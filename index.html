@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0d1b12">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Pin Liga</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="css/style.css">
+  <script type="importmap">
+    { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <!-- MENU -->
+    <section id="scr-menu" class="screen active">
+      <div class="menu-box">
+        <h1>PIN<span>LIGA</span></h1>
+        <p class="sub">Futebol de pinos • 11 contra 11</p>
+        <div class="menu-btns">
+          <button id="btnContinue" class="primary">Continuar Liga</button>
+          <button id="btnNewLeague">Nova Liga</button>
+          <button id="btnFriendly">Amistoso</button>
+          <button id="btnSettings">Configurações (níveis)</button>
+          <button id="btnFullscreen" class="ghost">Tela cheia</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ESCOLHA DE TIME -->
+    <section id="scr-pick" class="screen">
+      <header class="bar"><button class="ghost back" data-back>‹ Voltar</button><h2 id="pickTitle">Escolha seu time</h2><span></span></header>
+      <div class="pick-body">
+        <div id="teamGrid" class="team-grid"></div>
+        <div id="formWrap" class="form-wrap">
+          <h3>Esquema tático</h3>
+          <div id="formGrid" class="form-grid"></div>
+          <canvas id="formPreview" width="220" height="150"></canvas>
+          <button id="pickNext" class="primary" disabled>Continuar</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- NÍVEIS -->
+    <section id="scr-levels" class="screen">
+      <header class="bar"><button class="ghost back" id="levelsBack">‹ Voltar</button><h2>Níveis dos times (0–100)</h2><span></span></header>
+      <p class="hint">Time: precisão dos chutes e velocidade dos pinos na defesa. Goleiro: velocidade do goleiro.</p>
+      <div class="levels-tools">
+        <button id="lvRandom" class="ghost">Aleatório</button>
+        <button id="lvAll50" class="ghost">Todos 50</button>
+        <button id="lvSave" class="primary">Salvar</button>
+      </div>
+      <div id="levelsList" class="levels-list"></div>
+    </section>
+
+    <!-- LIGA -->
+    <section id="scr-hub" class="screen">
+      <header class="bar"><button class="ghost back" id="hubMenu">‹ Menu</button><h2 id="hubTitle">Liga</h2><button class="ghost" id="hubSettings">Níveis</button></header>
+      <div class="hub-body">
+        <div class="hub-left">
+          <div id="nextCard" class="card"></div>
+          <div class="card">
+            <label class="row">Seu esquema
+              <select id="hubForm"></select>
+            </label>
+            <div class="row-btns">
+              <button id="hubPlay" class="primary">Jogar</button>
+              <button id="hubSim">Simular</button>
+            </div>
+          </div>
+          <div class="card"><h3 id="lastTitle">Última rodada</h3><div id="lastResults" class="results"></div></div>
+        </div>
+        <div class="hub-right card">
+          <table id="table" class="table"></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- JOGO -->
+    <section id="scr-game" class="screen">
+      <canvas id="gameCanvas"></canvas>
+      <div id="hud">
+        <div id="scoreboard">
+          <span id="hT0" class="tcode">FLA</span><span id="hS0" class="sc">0</span>
+          <span id="hTime" class="time">1:30</span>
+          <span id="hS1" class="sc">0</span><span id="hT1" class="tcode">PAL</span>
+        </div>
+        <div id="hTurn"></div>
+        <div id="hDots">●●</div>
+        <button id="pauseBtn" class="hud-btn">II</button>
+        <div id="powerBar"><div id="powerFill"></div><span>FORÇA</span></div>
+        <button id="kickBtn">CHUTAR</button>
+        <canvas id="radar" width="168" height="112"></canvas>
+        <div id="banner"></div>
+        <div id="dragHint">Arraste em qualquer lugar para girar a câmera</div>
+      </div>
+      <div id="pauseMenu" class="overlay">
+        <div class="modal-box">
+          <h2>Pausado</h2>
+          <button id="pResume" class="primary">Continuar</button>
+          <button id="pQuit">Abandonar partida</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="modal" class="overlay"><div class="modal-box" id="modalBox"></div></div>
+    <div id="rotate"><div>⟳</div><p>Gire o celular para a horizontal</p></div>
+  </div>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

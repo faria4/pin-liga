@@ -1,0 +1,938 @@
+import * as THREE from 'three';
+import { FORMATIONS, ROLE_SIZE, keeperColor } from './data.js';
+
+// ---------------- Constantes do campo e da física ----------------
+export const L = 70, W = 46;            // comprimento (x) e largura (z) do campo
+const HALF_L = L / 2, HALF_W = W / 2;
+const GW = 8, GH = 3.0, GD = 2.2;       // largura, altura e profundidade do gol
+const POST_R = 0.12;
+export const BALL_R = 0.32;
+const GRAV = 14;
+const ROLL_A = 3.0, ROLL_K = 0.4;       // atrito de rolamento (constante + proporcional)
+const AIR_K = 0.03;                     // arrasto do ar
+const REACH = 6;                        // quanto um pino pode se afastar da posição de origem
+const PHYS_DT = 1 / 240;
+const POWER_PERIOD = 1.1;               // segundos para a barra subir e descer
+const ZSCALE = HALF_W * 0.8;
+// Velocidade e tempo de reação dos pinos/goleiro em função do nível (0..100)
+const pinSpeed = lv => 1.6 + 5.4 * lv / 100;
+const gkSpeed = lv => 1.0 + 2.8 * lv / 100;
+const pinReact = lv => 0.5 - 0.3 * lv / 100;
+const gkReact = lv => 0.55 - 0.3 * lv / 100;
+
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const ease = t => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+function gauss() { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+function angDiff(a, b) { let d = b - a; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; }
+
+// Força 0..1 -> velocidade. Mais força = mais alcance e mais altura.
+export function kickVelocity(power, yaw) {
+  const vh = 6 + 22 * power, vy = 0.6 + 9 * power * power;
+  return { x: Math.cos(yaw) * vh, y: vy, z: Math.sin(yaw) * vh };
+}
+
+// Integração livre da bola (gravidade, quique, rolamento). Usada no jogo e na "previsão" da CPU.
+function integrateFree(p, v, dt) {
+  const onGround = p.y <= BALL_R + 1e-3 && Math.abs(v.y) < 1e-3;
+  if (onGround) {
+    v.y = 0;
+    const s = Math.hypot(v.x, v.z);
+    if (s > 0) {
+      const dec = (ROLL_A + ROLL_K * s) * dt;
+      if (s <= dec) { v.x = 0; v.z = 0; } else { const f = (s - dec) / s; v.x *= f; v.z *= f; }
+    }
+  } else {
+    v.y -= GRAV * dt;
+    const f = 1 - AIR_K * dt; v.x *= f; v.z *= f;
+  }
+  p.x += v.x * dt; p.y += v.y * dt; p.z += v.z * dt;
+  if (p.y < BALL_R) {
+    p.y = BALL_R;
+    if (v.y < -1.5) { v.y = -v.y * 0.5; v.x *= 0.85; v.z *= 0.85; }
+    else v.y = 0;
+  }
+}
+
+// ---------------- Áudio simples ----------------
+let actx = null;
+function ac() { if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { actx = null; } } return actx; }
+export function unlockAudio() { const c = ac(); if (c && c.state === 'suspended') c.resume(); }
+function tone(type, f0, f1, dur, vol, wave = 'sine') {
+  const c = ac(); if (!c) return;
+  const t = c.currentTime, o = c.createOscillator(), g = c.createGain();
+  o.type = wave; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(c.destination); o.start(t); o.stop(t + dur + 0.02);
+}
+function noise(dur, vol, freq) {
+  const c = ac(); if (!c) return;
+  const len = Math.floor(c.sampleRate * dur), buf = c.createBuffer(1, len, c.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.min(1, i / (c.sampleRate * 0.15)) * (1 - i / len);
+  const s = c.createBufferSource(); s.buffer = buf;
+  const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = 0.6;
+  const g = c.createGain(); g.gain.value = vol;
+  s.connect(f).connect(g).connect(c.destination); s.start();
+}
+const sfx = {
+  kick: p => tone('k', 160, 55, 0.14, 0.35 + 0.4 * p),
+  hit: v => tone('h', 320, 120, 0.09, Math.min(0.35, 0.04 + v * 0.02), 'triangle'),
+  post: () => { tone('p', 1150, 900, 0.35, 0.12, 'square'); tone('p2', 760, 700, 0.3, 0.1); },
+  whistle: () => { tone('w', 2700, 2600, 0.25, 0.08, 'square'); },
+  goal: () => { noise(2.2, 0.5, 900); tone('w', 2700, 2600, 0.5, 0.06, 'square'); },
+};
+
+// ---------------- Texturas ----------------
+function canvasTex(cv) { const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t; }
+
+function kitTexture(kit, label) {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 256;
+  const g = cv.getContext('2d');
+  const { c1, c2, c3 = c2 } = kit;
+  g.fillStyle = c1; g.fillRect(0, 0, 512, 256);
+  const n = kit.n || 8;
+  if (kit.pattern === 'stripes') { const w = 512 / (n * 2); g.fillStyle = c2; for (let i = 0; i < n; i++) g.fillRect(i * 2 * w + w, 0, w, 256); }
+  else if (kit.pattern === 'hoops') { const h = 256 / n; g.fillStyle = c2; for (let i = 1; i < n; i += 2) g.fillRect(0, i * h, 512, h); }
+  else if (kit.pattern === 'tri') { const w = 512 / (n * 3); for (let i = 0; i < n; i++) { g.fillStyle = c2; g.fillRect(i * 3 * w + w, 0, w, 256); g.fillStyle = c3; g.fillRect(i * 3 * w + 2 * w, 0, w, 256); } }
+  else if (kit.pattern === 'band') { g.fillStyle = c2; g.fillRect(0, 70, 512, 26); g.fillStyle = c3; g.fillRect(0, 96, 512, 26); }
+  else if (kit.pattern === 'sash') { g.fillStyle = c2; for (const off of [0, 256]) { g.beginPath(); g.moveTo(off + 20, 0); g.lineTo(off + 90, 0); g.lineTo(off + 236, 256); g.lineTo(off + 166, 256); g.closePath(); g.fill(); } }
+  // calção
+  g.fillStyle = 'rgba(0,0,0,0.18)'; g.fillRect(0, 216, 512, 40);
+  if (label) {
+    g.font = 'bold 62px Arial, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.lineWidth = 8; g.strokeStyle = kit.stroke || '#000'; g.fillStyle = kit.text || '#fff';
+    for (const x of [128, 384]) { g.strokeText(label, x, 150); g.fillText(label, x, 150); }
+  }
+  return canvasTex(cv);
+}
+
+function blobTexture() {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+  const g = cv.getContext('2d'), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(0,0,0,0.55)'); gr.addColorStop(0.6, 'rgba(0,0,0,0.25)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(cv);
+}
+
+function ballTexture() {
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 128;
+  const g = cv.getContext('2d'); g.fillStyle = '#fafafa'; g.fillRect(0, 0, 256, 128);
+  g.fillStyle = '#1a1a1a';
+  const spots = [[0.5, 0.5], [0, 0.5], [0.25, 0.2], [0.75, 0.2], [0.25, 0.8], [0.75, 0.8], [0.5, 0.05], [0.5, 0.95]];
+  for (const [u, v] of spots) for (const du of [-1, 0, 1]) { g.beginPath(); g.arc((u + du) * 256, v * 128, 15, 0, Math.PI * 2); g.fill(); }
+  return canvasTex(cv);
+}
+
+function fieldTexture(renderer) {
+  const M = 6, fw = L + 2 * M, fh = W + 2 * M, ppu = 20;
+  const cv = document.createElement('canvas'); cv.width = fw * ppu; cv.height = fh * ppu;
+  const g = cv.getContext('2d');
+  g.setTransform(ppu, 0, 0, ppu, (fw / 2) * ppu, (fh / 2) * ppu);
+  for (let x = -fw / 2, i = 0; x < fw / 2; x += 5, i++) { g.fillStyle = i % 2 ? '#3d8a37' : '#45963e'; g.fillRect(x, -fh / 2, 5, fh); }
+  g.strokeStyle = 'rgba(255,255,255,0.92)'; g.lineWidth = 0.16;
+  g.strokeRect(-HALF_L, -HALF_W, L, W);
+  g.beginPath(); g.moveTo(0, -HALF_W); g.lineTo(0, HALF_W); g.stroke();
+  g.beginPath(); g.arc(0, 0, 6.1, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = '#fff'; g.beginPath(); g.arc(0, 0, 0.25, 0, Math.PI * 2); g.fill();
+  for (const s of [-1, 1]) {
+    const x = s * HALF_L;
+    g.strokeRect(Math.min(x, x - s * 11), -13.5, 11, 27);
+    g.strokeRect(Math.min(x, x - s * 3.7), -7.7, 3.7, 15.4);
+    g.beginPath(); g.arc(x - s * 7.3, 0, 0.22, 0, Math.PI * 2); g.fill();
+    g.beginPath();
+    const a = Math.acos(3.7 / 6.1);
+    if (s > 0) g.arc(x - 7.3, 0, 6.1, Math.PI - a, Math.PI + a); else g.arc(x + 7.3, 0, 6.1, -a, a);
+    g.stroke();
+    for (const zs of [-1, 1]) { g.beginPath(); g.arc(x, zs * HALF_W, 0.8, 0, Math.PI * 2); g.stroke(); }
+  }
+  const t = canvasTex(cv);
+  t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  return { tex: t, fw, fh };
+}
+
+function gridLines(w, h, nw, nh, mat) {
+  const pts = [];
+  for (let i = 0; i <= nw; i++) { const x = -w / 2 + (w * i) / nw; pts.push(x, -h / 2, 0, x, h / 2, 0); }
+  for (let j = 0; j <= nh; j++) { const y = -h / 2 + (h * j) / nh; pts.push(-w / 2, y, 0, w / 2, y, 0); }
+  const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  return new THREE.LineSegments(geo, mat);
+}
+
+let sharedRenderer = null;
+function getRenderer(canvas) {
+  if (!sharedRenderer) {
+    sharedRenderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    sharedRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+    sharedRenderer.outputColorSpace = THREE.SRGBColorSpace;
+  }
+  return sharedRenderer;
+}
+
+// =====================================================================
+//  Partida
+//  Time 0 = usuário (ataca +X).  Time 1 = CPU (ataca -X).
+// =====================================================================
+export class Match {
+  /**
+   * o: { canvas, codes:[c0,c1], kits:[k0,k1], formations:[f0,f1], levels:[{team,gk},{team,gk}],
+   *      duration, onEnd(score), onQuit() }
+   */
+  constructor(o) {
+    this.o = o;
+    this.canvas = o.canvas;
+    this.r = getRenderer(o.canvas);
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x9fd0ff);
+    this.scene.fog = new THREE.Fog(0x9fd0ff, 70, 190);
+    this.cam = new THREE.PerspectiveCamera(56, 16 / 9, 0.1, 400);
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x3d5c2a, 1.6));
+    const sun = new THREE.DirectionalLight(0xffffff, 1.8); sun.position.set(25, 50, 15); this.scene.add(sun);
+
+    this.blobTex = blobTexture();
+    this.disposables = [];
+    this.buildField();
+    this.buildGoals();
+    this.buildBall();
+    this.buildPins();
+    this.buildAimArrow();
+
+    // estado
+    this.score = [0, 0];
+    this.timeLeft = o.duration || 90;
+    this.timeUp = false;
+    this.state = 'idle';
+    this.possession = Math.random() < 0.5 ? 0 : 1;
+    this.touches = 0;
+    this.lastTouch = this.possession;
+    this.yaw = 0; this.autoYaw = 0; this.autoYawOn = true;
+    this.power = 0; this.powerT = 0; this.showPower = 0;
+    this.mouth = 0;
+    this.paused = false;
+    this.camPos = new THREE.Vector3(-8, 3, 0);
+    this.camLook = new THREE.Vector3(0, 1, 0);
+    this.hud = {
+      t0: document.getElementById('hT0'), t1: document.getElementById('hT1'),
+      s0: document.getElementById('hS0'), s1: document.getElementById('hS1'),
+      time: document.getElementById('hTime'), turn: document.getElementById('hTurn'),
+      dots: document.getElementById('hDots'), power: document.getElementById('powerFill'),
+      powerWrap: document.getElementById('powerBar'), kick: document.getElementById('kickBtn'),
+      banner: document.getElementById('banner'), radar: document.getElementById('radar'),
+    };
+    this.hud.t0.textContent = o.codes[0]; this.hud.t1.textContent = o.codes[1];
+    this.hud.t0.style.background = o.kits[0].c1; this.hud.t0.style.color = o.kits[0].text;
+    this.hud.t1.style.background = o.kits[1].c1; this.hud.t1.style.color = o.kits[1].text;
+    this.radarCtx = this.hud.radar.getContext('2d');
+    this.lastHud = {};
+
+    this.bindInput();
+    this.onResize();
+    this.last = performance.now();
+    this.loop = this.loop.bind(this);
+    this.raf = requestAnimationFrame(this.loop);
+
+    // a bola entra rolando pela lateral até o centro
+    this.ball.p.set(-4, BALL_R, HALF_W + 4);
+    this.banner('SAÍDA DE BOLA', 1.6);
+    this.startTransition({ x: 0, z: 0 }, 1.8, () => { sfx.whistle(); this.startAim(); });
+  }
+
+  // ---------------- Construção da cena ----------------
+  buildField() {
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(500, 500), new THREE.MeshLambertMaterial({ color: 0x2f6a2a }));
+    ground.rotation.x = -Math.PI / 2; this.scene.add(ground);
+    const { tex, fw, fh } = fieldTexture(this.r);
+    const field = new THREE.Mesh(new THREE.PlaneGeometry(fw, fh), new THREE.MeshLambertMaterial({ map: tex }));
+    field.rotation.x = -Math.PI / 2; field.position.y = 0.002; this.scene.add(field);
+    // bandeirinhas de escanteio
+    const flagMat = new THREE.MeshLambertMaterial({ color: 0xffdd00 });
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.5, 6), new THREE.MeshLambertMaterial({ color: 0xffffff }));
+      pole.position.set(sx * (HALF_L + 0.3), 0.75, sz * (HALF_W + 0.3));
+      const flag = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.35), flagMat);
+      flag.position.set(sx * (HALF_L + 0.3) + 0.25, 1.32, sz * (HALF_W + 0.3)); flag.material.side = THREE.DoubleSide;
+      this.scene.add(pole, flag);
+    }
+  }
+
+  buildGoals() {
+    this.posts = [];
+    const postMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const netMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45 });
+    for (const s of [1, -1]) {
+      const x = s * HALF_L;
+      for (const zs of [-1, 1]) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(POST_R, POST_R, GH, 12), postMat);
+        post.position.set(x, GH / 2, zs * GW / 2); this.scene.add(post);
+        this.posts.push([x, 0, zs * GW / 2, x, GH, zs * GW / 2]);
+      }
+      const bar = new THREE.Mesh(new THREE.CylinderGeometry(POST_R, POST_R, GW + 2 * POST_R, 12), postMat);
+      bar.rotation.x = Math.PI / 2; bar.position.set(x, GH, 0); this.scene.add(bar);
+      this.posts.push([x, GH, -GW / 2, x, GH, GW / 2]);
+      // rede
+      const back = gridLines(GW, GH, 20, 8, netMat); back.rotation.y = Math.PI / 2; back.position.set(x + s * GD, GH / 2, 0);
+      const top = gridLines(GD, GW, 6, 20, netMat); top.rotation.x = Math.PI / 2; top.position.set(x + s * GD / 2, GH, 0);
+      this.scene.add(back, top);
+      for (const zs of [-1, 1]) { const side = gridLines(GD, GH, 6, 8, netMat); side.position.set(x + s * GD / 2, GH / 2, zs * GW / 2); this.scene.add(side); }
+    }
+  }
+
+  buildBall() {
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(BALL_R, 24, 16), new THREE.MeshLambertMaterial({ map: ballTexture() }));
+    const shadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: this.blobTex, transparent: true, depthWrite: false }));
+    shadow.rotation.x = -Math.PI / 2;
+    this.scene.add(mesh, shadow);
+    this.ball = { p: new THREE.Vector3(0, BALL_R, 0), v: new THREE.Vector3(), mesh, shadow, prev: new THREE.Vector3() };
+  }
+
+  buildPins() {
+    const o = this.o;
+    this.pins = [];
+    const geos = {};
+    for (const role of Object.keys(ROLE_SIZE)) {
+      const { h, r } = ROLE_SIZE[role];
+      geos[role] = { body: new THREE.CylinderGeometry(r * 0.97, r * 1.06, h - r, 22), head: new THREE.SphereGeometry(r * 0.97, 22, 12, 0, Math.PI * 2, 0, Math.PI / 2) };
+    }
+    const shadowMat = new THREE.MeshBasicMaterial({ map: this.blobTex, transparent: true, depthWrite: false });
+    const shadowGeo = new THREE.PlaneGeometry(1, 1);
+    const gkCol0 = keeperColor(o.kits[0], o.kits[1]);
+    const gkCol1 = keeperColor(o.kits[0], o.kits[1], [gkCol0]);
+    for (let t = 0; t < 2; t++) {
+      const d = t === 0 ? 1 : -1;
+      const kit = o.kits[t];
+      const bodyMat = new THREE.MeshLambertMaterial({ map: kitTexture(kit, o.codes[t]) });
+      const headMat = new THREE.MeshLambertMaterial({ color: kit.head || kit.c2 });
+      const gkKit = { pattern: 'solid', c1: t === 0 ? gkCol0 : gkCol1, text: '#111', stroke: '#fff' };
+      const gkBody = new THREE.MeshLambertMaterial({ map: kitTexture(gkKit, o.codes[t]) });
+      const gkHead = new THREE.MeshLambertMaterial({ color: 0x222222 });
+      const list = [{ role: 'GK', x: 0, z: 0, gk: true }, ...FORMATIONS[o.formations[t]]];
+      for (const f of list) {
+        const { h, r } = ROLE_SIZE[f.role];
+        const hx = f.gk ? d * (-HALF_L + 0.9) : d * (-HALF_L + f.x * L);
+        const hz = d * f.z * ZSCALE;
+        const g = new THREE.Group();
+        const bm = (f.gk ? gkBody : bodyMat).clone(), hm = (f.gk ? gkHead : headMat).clone();
+        bm.transparent = true; hm.transparent = true;
+        const body = new THREE.Mesh(geos[f.role].body, bm); body.position.y = (h - r) / 2;
+        const head = new THREE.Mesh(geos[f.role].head, hm); head.position.y = h - r;
+        const sh = new THREE.Mesh(shadowGeo, shadowMat); sh.rotation.x = -Math.PI / 2; sh.position.y = 0.01; sh.scale.setScalar(r * 3.2);
+        g.add(body, head, sh);
+        g.position.set(hx, 0, hz);
+        this.scene.add(g);
+        this.pins.push({ t, role: f.role, gk: !!f.gk, h, r, hx, hz, x: hx, z: hz, vx: 0, vz: 0, g, fx: hx, fz: hz, mats: [bm, hm], op: 1 });
+      }
+    }
+  }
+
+  buildAimArrow() {
+    const shape = new THREE.Shape();
+    shape.moveTo(0, -0.12); shape.lineTo(2.2, -0.12); shape.lineTo(2.2, -0.35); shape.lineTo(3.0, 0); shape.lineTo(2.2, 0.35); shape.lineTo(2.2, 0.12); shape.lineTo(0, 0.12);
+    const m = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, depthWrite: false }));
+    m.rotation.x = -Math.PI / 2;
+    const g = new THREE.Group(); g.add(m); m.position.x = 0.6; g.visible = false;
+    this.scene.add(g); this.arrow = g;
+  }
+
+  // ---------------- Entrada ----------------
+  bindInput() {
+    let drag = null;
+    this._down = e => {
+      unlockAudio();
+      if (e.target !== this.canvas) return;
+      drag = { id: e.pointerId, x: e.clientX };
+      try { this.canvas.setPointerCapture(e.pointerId); } catch (_) { }
+    };
+    this._move = e => {
+      if (!drag || drag.id !== e.pointerId) return;
+      const dx = e.clientX - drag.x; drag.x = e.clientX;
+      if (this.canUserAim()) { this.yaw += dx * 0.0065; this.autoYawOn = false; }
+    };
+    this._up = e => { if (drag && drag.id === e.pointerId) drag = null; };
+    this._kick = e => { e.preventDefault(); e.stopPropagation(); unlockAudio(); this.userKick(); };
+    this._key = e => {
+      if (e.code === 'Space') { e.preventDefault(); this.userKick(); }
+      if (e.code === 'ArrowLeft' && this.canUserAim()) { this.yaw -= 0.05; this.autoYawOn = false; }
+      if (e.code === 'ArrowRight' && this.canUserAim()) { this.yaw += 0.05; this.autoYawOn = false; }
+    };
+    this._resize = () => this.onResize();
+    this.canvas.addEventListener('pointerdown', this._down);
+    window.addEventListener('pointermove', this._move);
+    window.addEventListener('pointerup', this._up);
+    window.addEventListener('pointercancel', this._up);
+    this.hud.kick.addEventListener('pointerdown', this._kick);
+    window.addEventListener('keydown', this._key);
+    window.addEventListener('resize', this._resize);
+  }
+
+  onResize() {
+    const w = window.innerWidth, h = window.innerHeight;
+    this.r.setSize(w, h, false);
+    this.canvas.style.width = w + 'px'; this.canvas.style.height = h + 'px';
+    this.cam.aspect = w / h;
+    this.cam.fov = w / h < 1.4 ? 64 : 54;
+    this.cam.updateProjectionMatrix();
+  }
+
+  canUserAim() { return this.state === 'aim' && this.possession === 0 && !this.paused; }
+
+  setPaused(p) { this.paused = p; }
+
+  destroy() {
+    cancelAnimationFrame(this.raf);
+    this.canvas.removeEventListener('pointerdown', this._down);
+    window.removeEventListener('pointermove', this._move);
+    window.removeEventListener('pointerup', this._up);
+    window.removeEventListener('pointercancel', this._up);
+    this.hud.kick.removeEventListener('pointerdown', this._kick);
+    window.removeEventListener('keydown', this._key);
+    window.removeEventListener('resize', this._resize);
+    this.scene.traverse(obj => {
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) { const m = obj.material; if (m.map) m.map.dispose(); m.dispose(); }
+    });
+    this.r.renderLists.dispose();
+  }
+
+  // ---------------- Fluxo da partida ----------------
+  banner(text, dur = 1.5, cls = '') {
+    const b = this.hud.banner;
+    b.textContent = text; b.className = 'show ' + cls;
+    clearTimeout(this._bannerT);
+    this._bannerT = setTimeout(() => { b.className = ''; }, dur * 1000);
+  }
+
+  // anima a bola (opcional) e todos os pinos para a formação
+  startTransition(ballTo, dur, next) {
+    this.state = 'transition';
+    this.arrow.visible = false;
+    this.anim = {
+      t: 0, dur,
+      bx: this.ball.p.x, bz: this.ball.p.z, by: this.ball.p.y,
+      to: ballTo, next,
+    };
+    for (const p of this.pins) { p.fx = p.x; p.fz = p.z; p.vx = 0; p.vz = 0; }
+    this.ball.v.set(0, 0, 0);
+  }
+
+  updateTransition(dt) {
+    const a = this.anim; a.t += dt;
+    const k = ease(Math.min(1, a.t / a.dur));
+    for (const p of this.pins) { p.x = p.fx + (p.hx - p.fx) * k; p.z = p.fz + (p.hz - p.fz) * k; }
+    if (a.to) {
+      this.ball.p.x = a.bx + (a.to.x - a.bx) * k;
+      this.ball.p.z = a.bz + (a.to.z - a.bz) * k;
+      this.ball.p.y = BALL_R + (a.by - BALL_R) * (1 - k);
+    }
+    if (a.t >= a.dur) {
+      this.resolveOverlaps();
+      const n = a.next; this.anim = null; n();
+    }
+  }
+
+  // Se após reorganizar algum pino ficou em cima da bola, ele "empurra" a bola para fora.
+  resolveOverlaps() {
+    const b = this.ball.p;
+    for (let it = 0; it < 4; it++) {
+      let moved = false;
+      for (const p of this.pins) {
+        const dx = b.x - p.x, dz = b.z - p.z, d = Math.hypot(dx, dz), md = p.r + BALL_R + 0.03;
+        if (d < md) {
+          const nx = d > 1e-4 ? dx / d : (p.t === 0 ? 1 : -1), nz = d > 1e-4 ? dz / d : 0;
+          b.x = p.x + nx * md; b.z = p.z + nz * md; moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+    b.x = clamp(b.x, -HALF_L + BALL_R, HALF_L - BALL_R);
+    b.z = clamp(b.z, -HALF_W + BALL_R, HALF_W - BALL_R);
+    b.y = BALL_R;
+  }
+
+  goalYaw(team) {
+    const gx = team === 0 ? HALF_L : -HALF_L;
+    return Math.atan2(0 - this.ball.p.z, gx - this.ball.p.x);
+  }
+
+  startAim() {
+    if (this.timeUp) { this.endMatch(); return; }
+    this.state = 'aim';
+    this.stateT = 0;
+    this.powerT = Math.random() * POWER_PERIOD;
+    this.ball.v.set(0, 0, 0);
+    for (const p of this.pins) { p.vx = 0; p.vz = 0; }
+    if (this.possession === 0) {
+      if (this.touches === 0 || this.autoYawOn) { this.autoYaw = this.goalYaw(0); this.autoYawOn = true; }
+      else this.autoYawOn = false;
+    } else {
+      this.plan = this.cpuPlan();
+      this.cpuStartYaw = this.yaw;
+    }
+  }
+
+  userKick() {
+    if (!this.canUserAim() || this.stateT < 0.15) return;
+    const lv = this.o.levels[0].team;
+    const err = gauss() * (1 - lv / 100) * 0.045;
+    this.kick(0, this.power, this.yaw + err);
+  }
+
+  kick(team, power, yaw) {
+    const v = kickVelocity(power, yaw);
+    this.ball.v.set(v.x, v.y, v.z);
+    this.ball.p.y = BALL_R + 0.001;
+    this.showPower = power;
+    this.lastTouch = team;
+    this.kicker = team;
+    this.touches++;
+    this.mouth = 0;
+    this.stopFrames = 0;
+    this.state = 'moving';
+    this.stateT = 0;
+    this.arrow.visible = false;
+    for (const p of this.pins) { p.vx = 0; p.vz = 0; }
+    sfx.kick(power);
+  }
+
+  onBallStopped() {
+    for (const p of this.pins) { p.vx = 0; p.vz = 0; }
+    if (this.timeUp) { this.endMatch(); return; }
+    if (this.touches < 2) { this.startAim(); return; }
+    // inverte a posse e reorganiza
+    this.possession = 1 - this.possession;
+    this.touches = 0;
+    this.autoYawOn = true;
+    this.banner(this.possession === 0 ? 'SUA POSSE' : 'POSSE DO ADVERSÁRIO', 1.1, 'small');
+    this.startTransition(null, 0.9, () => this.startAim());
+  }
+
+  onGoal(side) {
+    const scorer = side > 0 ? 0 : 1;
+    this.score[scorer]++;
+    this.state = 'goal'; this.stateT = 0;
+    this.goalScorer = scorer;
+    const own = scorer !== this.lastTouch && this.kicker !== scorer;
+    this.banner(own ? 'GOL CONTRA!' : 'GOOOL!', 2.4, scorer === 0 ? 'goal' : 'goal cpu');
+    sfx.goal();
+  }
+
+  onOut(ev) {
+    this.state = 'out'; this.stateT = 0;
+    const p = this.ball.p;
+    let team, spot, label;
+    if (ev.type === 'side') {
+      team = 1 - this.lastTouch;
+      spot = { x: clamp(p.x, -HALF_L + 1, HALF_L - 1), z: Math.sign(p.z) * (HALF_W - 0.6) };
+      label = 'LATERAL';
+    } else {
+      const s = ev.side;                 // linha de fundo do lado s
+      const defTeam = s > 0 ? 1 : 0;     // quem defende esse gol
+      if (this.lastTouch === defTeam) {
+        team = 1 - defTeam;
+        spot = { x: s * (HALF_L - 0.6), z: (p.z >= 0 ? 1 : -1) * (HALF_W - 0.6) };
+        label = 'ESCANTEIO';
+      } else {
+        team = defTeam;
+        spot = { x: s * (HALF_L - 5), z: (p.z >= 0 ? 1 : -1) * 4 };
+        label = 'TIRO DE META';
+      }
+    }
+    this.outInfo = { team, spot };
+    sfx.whistle();
+    this.banner(label + (team === 0 ? ' • SUA BOLA' : ' • ADVERSÁRIO'), 1.6, 'small');
+  }
+
+  afterOut() {
+    if (this.timeUp) { this.endMatch(); return; }
+    const { team, spot } = this.outInfo;
+    this.possession = team; this.touches = 0; this.autoYawOn = true;
+    this.startTransition(spot, 1.1, () => this.startAim());
+  }
+
+  afterGoal() {
+    if (this.timeUp) { this.endMatch(); return; }
+    this.possession = 1 - this.goalScorer; this.touches = 0; this.autoYawOn = true;
+    this.startTransition({ x: 0, z: 0 }, 1.8, () => { sfx.whistle(); this.startAim(); });
+  }
+
+  endMatch() {
+    if (this.state === 'ended') return;
+    this.state = 'ended';
+    sfx.whistle(); setTimeout(() => sfx.whistle(), 350); setTimeout(() => sfx.whistle(), 700);
+    this.banner('FIM DE JOGO', 2.5);
+    setTimeout(() => this.o.onEnd && this.o.onEnd(this.score.slice()), 2300);
+  }
+
+  // ---------------- Física ----------------
+  stepPhysics(h, detect) {
+    const b = this.ball;
+    const prevX = b.p.x;
+    if (detect && this.state === 'moving') this.updateDefense(h);
+    integrateFree(b.p, b.v, h);
+    // pinos
+    for (const pin of this.pins) {
+      if (Math.abs(pin.x - b.p.x) > 2 || Math.abs(pin.z - b.p.z) > 2) continue;
+      const imp = this.capsule(pin.x, 0, pin.z, pin.x, pin.h - pin.r, pin.z, pin.r, pin.vx, pin.vz, 0.55);
+      if (imp) { this.lastTouch = pin.t; if (imp > 0.6) sfx.hit(imp); }
+    }
+    // traves
+    for (const s of this.posts) {
+      if (Math.abs(s[0] - b.p.x) > 1.5) continue;
+      const imp = this.capsule(s[0], s[1], s[2], s[3], s[4], s[5], POST_R, 0, 0, 0.7);
+      if (imp > 0.5) sfx.post();
+    }
+    // linha do gol / rede
+    const p = b.p;
+    for (const s of [1, -1]) {
+      if (s * prevX < HALF_L && s * p.x >= HALF_L) this.mouth = (Math.abs(p.z) < GW / 2 && p.y < GH) ? s : 0;
+    }
+    if (this.mouth) {
+      const s = this.mouth;
+      if (s * p.x < HALF_L - 0.05) this.mouth = 0;
+      else this.netConstraint(s);
+    }
+    if (!detect) return null;
+    if (this.mouth && this.mouth * p.x - BALL_R > HALF_L) return { type: 'goal', side: this.mouth };
+    if (Math.abs(p.z) - BALL_R > HALF_W) return { type: 'side' };
+    if (!this.mouth && Math.abs(p.x) - BALL_R > HALF_L) return { type: 'end', side: Math.sign(p.x) };
+    return null;
+  }
+
+  netConstraint(s) {
+    const p = this.ball.p, v = this.ball.v;
+    if (s * p.x <= HALF_L) return;
+    const back = HALF_L + GD;
+    if (s * p.x + BALL_R > back) { p.x = s * (back - BALL_R); if (s * v.x > 0) v.x = -v.x * 0.12; v.y *= 0.6; v.z *= 0.6; }
+    if (Math.abs(p.z) + BALL_R > GW / 2) { p.z = Math.sign(p.z) * (GW / 2 - BALL_R); v.z = -v.z * 0.12; v.x *= 0.7; }
+    if (p.y + BALL_R > GH) { p.y = GH - BALL_R; if (v.y > 0) v.y = -v.y * 0.1; }
+  }
+
+  // Colisão bola x cápsula (segmento com raio). Retorna a velocidade de impacto (0 = sem contato).
+  capsule(ax, ay, az, bx, by, bz, rad, ovx, ovz, e) {
+    const p = this.ball.p, v = this.ball.v;
+    const dx = bx - ax, dy = by - ay, dz = bz - az, dd = dx * dx + dy * dy + dz * dz;
+    let t = dd > 0 ? ((p.x - ax) * dx + (p.y - ay) * dy + (p.z - az) * dz) / dd : 0;
+    t = clamp(t, 0, 1);
+    const cx = ax + dx * t, cy = ay + dy * t, cz = az + dz * t;
+    let nx = p.x - cx, ny = p.y - cy, nz = p.z - cz;
+    const dist = Math.hypot(nx, ny, nz), md = rad + BALL_R;
+    if (dist >= md) return 0;
+    if (dist < 1e-6) { nx = 1; ny = 0; nz = 0; } else { nx /= dist; ny /= dist; nz /= dist; }
+    p.x = cx + nx * md; p.y = Math.max(BALL_R, cy + ny * md); p.z = cz + nz * md;
+    const rvx = v.x - ovx, rvy = v.y, rvz = v.z - ovz;
+    const vn = rvx * nx + rvy * ny + rvz * nz;
+    if (vn >= 0) return 0.001;
+    v.x -= (1 + e) * vn * nx; v.y -= (1 + e) * vn * ny; v.z -= (1 + e) * vn * nz;
+    // atrito tangencial leve
+    const tx = rvx - vn * nx, ty = rvy - vn * ny, tz = rvz - vn * nz;
+    v.x -= tx * 0.08; v.y -= ty * 0.08; v.z -= tz * 0.08;
+    return -vn;
+  }
+
+  // Pinos do time que defende se movem para bloquear a trajetória da bola.
+  updateDefense(h) {
+    const def = 1 - this.kicker;
+    const lv = this.o.levels[def];
+    const sp = pinSpeed(lv.team);
+    const gsp = gkSpeed(lv.gk);
+    const pinOn = this.stateT > pinReact(lv.team), gkOn = this.stateT > gkReact(lv.gk);
+    const b = this.ball.p, v = this.ball.v;
+    const s = Math.hypot(v.x, v.z);
+    const k = 1 - Math.exp(-9 * h);
+    for (const pin of this.pins) {
+      if (pin.t !== def) continue;
+      if (pin.gk) {
+        if (!gkOn) continue;
+        let zt;
+        const towards = Math.abs(v.x) > 0.5 && (pin.hx - b.x) * v.x > 0;
+        if (towards) zt = b.z + v.z * ((pin.hx - b.x) / v.x);
+        else zt = b.z * 0.12;
+        zt = clamp(zt, -GW / 2 + pin.r * 0.7, GW / 2 - pin.r * 0.7);
+        this.moveToward(pin, pin.hx, zt, gsp, h, k);
+        continue;
+      }
+      if (!pinOn) continue;
+      if (s > 1.0) {
+        const dx = v.x / s, dz = v.z / s;
+        const tp = (pin.x - b.x) * dx + (pin.z - b.z) * dz;
+        let tx, tz;
+        if (tp > -0.5) { const tt = Math.max(tp, 0); tx = b.x + dx * tt; tz = b.z + dz * tt; }
+        else { tx = pin.x; tz = pin.z; }
+        const ox = tx - pin.hx, oz = tz - pin.hz, od = Math.hypot(ox, oz);
+        if (od > REACH) { tx = pin.hx + ox / od * REACH; tz = pin.hz + oz / od * REACH; }
+        this.moveToward(pin, tx, tz, sp, h, k);
+      } else {
+        pin.vx *= 1 - k; pin.vz *= 1 - k;
+        pin.x += pin.vx * h; pin.z += pin.vz * h;
+      }
+    }
+    // separação simples entre pinos
+    for (const a of this.pins) {
+      if (a.t !== def || a.gk) continue;
+      for (const c of this.pins) {
+        if (c === a) continue;
+        const dx = a.x - c.x, dz = a.z - c.z, d = Math.hypot(dx, dz), md = a.r + c.r + 0.05;
+        if (d < md && d > 1e-4) { a.x = c.x + dx / d * md; a.z = c.z + dz / d * md; }
+      }
+    }
+  }
+
+  moveToward(pin, tx, tz, sp, h, k) {
+    const dx = tx - pin.x, dz = tz - pin.z, d = Math.hypot(dx, dz);
+    let dvx = 0, dvz = 0;
+    if (d > 0.02) { const m = Math.min(sp, d * 6) / d; dvx = dx * m; dvz = dz * m; }
+    pin.vx += (dvx - pin.vx) * k; pin.vz += (dvz - pin.vz) * k;
+    pin.x += pin.vx * h; pin.z += pin.vz * h;
+  }
+
+  // ---------------- IA da CPU ----------------
+  // Simula um chute sem colisões e mede quão "obstruído" ele está.
+  simPath(team, bp, yaw, power) {
+    const d = team === 0 ? 1 : -1;
+    const p = { x: bp.x, y: BALL_R + 0.001, z: bp.z };
+    const v = kickVelocity(power, yaw);
+    const defLv = this.o.levels[1 - team];
+    const dsp = pinSpeed(defLv.team), dreact = pinReact(defLv.team);
+    const pen = new Float32Array(this.pins.length);
+    const dt = 1 / 60;
+    let t = 0, res = { goal: false, out: false };
+    for (let i = 0; i < 600; i++) {
+      const px = p.x;
+      integrateFree(p, v, dt); t += dt;
+      if (d * px < HALF_L && d * p.x >= HALF_L) {
+        if (Math.abs(p.z) < GW / 2 - BALL_R - 0.05 && p.y < GH - BALL_R - 0.05) { res.goal = true; res.crossZ = p.z; res.crossY = p.y; res.crossT = t; }
+        else res.out = true;
+        break;
+      }
+      if (Math.abs(p.z) > HALF_W - 1 || -d * p.x > HALF_L - 0.5) { res.out = true; break; }
+      if (i % 2 === 0) {
+        for (let j = 0; j < this.pins.length; j++) {
+          const pin = this.pins[j];
+          if (pin.gk) continue;
+          if (p.y - BALL_R > pin.h) continue;
+          const hd = Math.hypot(p.x - pin.x, p.z - pin.z);
+          const clear = pin.r + BALL_R;
+          let val = 0;
+          if (pin.t === team) { if (hd < clear + 0.1) val = 3; }
+          else {
+            const reach = Math.min(REACH, dsp * Math.max(0, t - dreact) * 0.6) + 0.25;
+            if (hd < clear + reach) val = hd < clear + 0.1 ? 3 : (clear + reach - hd) / reach * 1.2;
+          }
+          if (val > pen[j]) pen[j] = val;
+        }
+      }
+      if (v.x === 0 && v.z === 0 && p.y <= BALL_R + 1e-3) break;
+    }
+    let pens = 0; for (let j = 0; j < pen.length; j++) pens += pen[j];
+    res.pen = pens; res.end = { x: p.x, z: p.z }; res.t = t;
+    return res;
+  }
+
+  cpuPlan() {
+    const team = this.possession;
+    const d = team === 0 ? 1 : -1;
+    const gx = d * HALF_L;
+    const bp = this.ball.p;
+    const lv = this.o.levels[team].team;
+    const keeper = this.pins.find(p => p.gk && p.t !== team);
+    const gkLv = this.o.levels[1 - team].gk;
+    const gksp = gkSpeed(gkLv), gkr = gkReact(gkLv);
+    const distGoal = Math.hypot(gx - bp.x, bp.z);
+    const lastTouch = this.touches === 1;
+
+    let bestShot = null;
+    if (distGoal < 52 && d * (gx - bp.x) > 2) {
+      for (let zt = -GW / 2 + 0.6; zt <= GW / 2 - 0.6 + 1e-6; zt += 0.45) {
+        const yaw = Math.atan2(zt - bp.z, gx - bp.x);
+        for (let pw = 0.05; pw <= 1.0001; pw += 0.025) {
+          const r = this.simPath(team, bp, yaw, pw);
+          if (!r.goal) continue;
+          const kReach = gksp * Math.max(0, r.crossT - gkr) + keeper.r + BALL_R;
+          const gap = Math.abs(r.crossZ - keeper.z);
+          const kpen = gap < kReach ? (kReach - gap) / kReach * 3 : 0;
+          const score = 10 - r.pen * 3 - kpen * 2.5 - r.crossT * 0.8;
+          if (!bestShot || score > bestShot.score) bestShot = { yaw, power: pw, score, kind: 'shot' };
+        }
+      }
+    }
+    let bestAdv = null;
+    const baseYaw = Math.atan2(-bp.z * 0.6, gx - bp.x);
+    for (let a = -80; a <= 80; a += 8) {
+      const yaw = baseYaw + a * Math.PI / 180;
+      for (let pw = 0.05; pw <= 0.95; pw += 0.05) {
+        const r = this.simPath(team, bp, yaw, pw);
+        if (r.out) continue;
+        if (r.goal) continue; // já avaliado como chute
+        const endDist = Math.hypot(gx - r.end.x, r.end.z);
+        const ideal = 17;
+        let score = -Math.abs(endDist - ideal) * 0.5 - r.pen * 2.2 - Math.max(0, Math.abs(r.end.z) - 10) * 0.25;
+        if (endDist > distGoal) score -= 6; // não recuar
+        if (!lastTouch) score += 0; else score -= 3;
+        if (!bestAdv || score > bestAdv.score) bestAdv = { yaw, power: pw, score, kind: 'adv' };
+      }
+    }
+    let plan;
+    if (bestShot && (lastTouch ? bestShot.score > -12 : bestShot.score > 1.5 || (distGoal < 22 && bestShot.score > -3))) plan = bestShot;
+    else plan = bestAdv || bestShot || { yaw: Math.atan2(-bp.z, gx - bp.x), power: 0.5 };
+    // erro proporcional ao nível
+    const e = 1 - lv / 100;
+    plan = { ...plan };
+    plan.yaw += gauss() * (0.012 + e * 0.11);
+    plan.power = clamp(plan.power + gauss() * (0.01 + e * 0.09), 0.02, 1);
+    return plan;
+  }
+
+  // ---------------- Loop ----------------
+  loop(now) {
+    this.raf = requestAnimationFrame(this.loop);
+    const dt = Math.min(0.05, (now - this.last) / 1000);
+    this.last = now;
+    if (!this.paused) this.update(dt);
+    this.updateVisuals(dt);
+    this.r.render(this.scene, this.cam);
+    this.updateHud();
+  }
+
+  update(dt) {
+    this.stateT = (this.stateT || 0) + dt;
+    const b = this.ball;
+    b.prev.copy(b.p);
+    switch (this.state) {
+      case 'transition': this.updateTransition(dt); break;
+      case 'aim': {
+        if (this.possession === 0) {
+          this.powerT += dt;
+          const ph = (this.powerT % POWER_PERIOD) / POWER_PERIOD;
+          this.power = ph < 0.5 ? ph * 2 : 2 - ph * 2;
+          if (this.autoYawOn) this.yaw += angDiff(this.yaw, this.autoYaw) * (1 - Math.exp(-6 * dt));
+          this.showPower = this.power;
+        } else {
+          const t = this.stateT;
+          const k = ease(Math.min(1, t / 0.9));
+          this.yaw = this.cpuStartYaw + angDiff(this.cpuStartYaw, this.plan.yaw) * k;
+          this.powerT += dt;
+          const ph = (this.powerT % POWER_PERIOD) / POWER_PERIOD;
+          this.showPower = t < 1.0 ? (ph < 0.5 ? ph * 2 : 2 - ph * 2) : this.plan.power;
+          if (t > 1.35) this.kick(1, this.plan.power, this.plan.yaw);
+        }
+        break;
+      }
+      case 'moving': {
+        const n = Math.ceil(dt / PHYS_DT), h = dt / n;
+        for (let i = 0; i < n; i++) {
+          const ev = this.stepPhysics(h, true);
+          if (ev) { if (ev.type === 'goal') this.onGoal(ev.side); else this.onOut(ev); break; }
+        }
+        if (!this.timeUp) { this.timeLeft -= dt; if (this.timeLeft <= 0) { this.timeLeft = 0; this.timeUp = true; } }
+        if (this.state === 'moving') {
+          const sp = b.v.length();
+          if (sp < 0.05 && b.p.y <= BALL_R + 0.002) { this.stopFrames++; if (this.stopFrames > 5) { b.v.set(0, 0, 0); this.onBallStopped(); } }
+          else this.stopFrames = 0;
+        }
+        break;
+      }
+      case 'goal': case 'out': {
+        const n = Math.ceil(dt / PHYS_DT), h = dt / n;
+        for (let i = 0; i < n; i++) this.stepPhysics(h, false);
+        if (this.state === 'goal' && this.stateT > 2.4) this.afterGoal();
+        if (this.state === 'out' && this.stateT > 1.4) this.afterOut();
+        break;
+      }
+    }
+  }
+
+  updateVisuals(dt) {
+    const b = this.ball;
+    // rotação de rolamento
+    const dx = b.p.x - b.prev.x, dz = b.p.z - b.prev.z, dl = Math.hypot(dx, dz);
+    if (dl > 1e-5) {
+      const axis = new THREE.Vector3(dz / dl, 0, -dx / dl);
+      b.mesh.rotateOnWorldAxis(axis, dl / BALL_R);
+    }
+    b.prev.copy(b.p);
+    b.mesh.position.copy(b.p);
+    const hgt = b.p.y - BALL_R;
+    b.shadow.position.set(b.p.x, 0.012, b.p.z);
+    b.shadow.scale.setScalar(BALL_R * 3 * (1 + hgt * 0.15));
+    b.shadow.material.opacity = Math.max(0.25, 1 - hgt * 0.15);
+    for (const p of this.pins) p.g.position.set(p.x, 0, p.z);
+
+    // seta de mira
+    const aimingUser = this.state === 'aim' && this.possession === 0;
+    this.arrow.visible = this.state === 'aim';
+    this.arrow.position.set(b.p.x, 0.03, b.p.z);
+    this.arrow.rotation.y = -this.yaw;
+    this.arrow.children[0].material.color.set(aimingUser ? 0xffffff : 0xff6060);
+
+    // câmera atrás da bola, alinhada com a direção do chute
+    const fx = Math.cos(this.yaw), fz = Math.sin(this.yaw);
+    const moving = this.state === 'moving' || this.state === 'goal' || this.state === 'out';
+    const dist = moving ? 6.8 : 5.0, hcam = moving ? 2.3 : 1.55;
+    const tgt = new THREE.Vector3(b.p.x - fx * dist, hcam + (moving ? hgt * 0.5 : 0), b.p.z - fz * dist);
+    const look = moving
+      ? new THREE.Vector3(b.p.x + fx * 3, 0.6 + hgt * 0.7, b.p.z + fz * 3)
+      : new THREE.Vector3(b.p.x + fx * 12, 0.95, b.p.z + fz * 12);
+    const kc = 1 - Math.exp(-(moving ? 5 : 10) * dt);
+    this.camPos.lerp(tgt, kc); this.camLook.lerp(look, kc);
+    this.cam.position.copy(this.camPos);
+    this.cam.lookAt(this.camLook);
+    // pinos entre a câmera e a bola ficam semitransparentes
+    const cx = this.camPos.x, cz = this.camPos.z, sx = b.p.x - cx, sz = b.p.z - cz, sl = sx * sx + sz * sz;
+    for (const p of this.pins) {
+      let target = 1;
+      if (sl > 1e-4) {
+        const t = ((p.x - cx) * sx + (p.z - cz) * sz) / sl;
+        if (t > -0.05 && t < 0.98) {
+          const qx = cx + sx * t - p.x, qz = cz + sz * t - p.z;
+          if (qx * qx + qz * qz < (p.r + 0.45) ** 2 && this.camPos.y < p.h + 0.6) target = 0.28;
+        }
+      }
+      if (Math.abs(p.op - target) > 0.01) {
+        p.op += (target - p.op) * Math.min(1, dt * 10);
+        p.mats[0].opacity = p.op; p.mats[1].opacity = p.op;
+        p.mats[0].depthWrite = p.mats[1].depthWrite = p.op > 0.95;
+      }
+    }
+  }
+
+  updateHud() {
+    const H = this.hud, last = this.lastHud;
+    const set = (key, el, val, prop = 'textContent') => { if (last[key] !== val) { last[key] = val; el[prop] = val; } };
+    set('s0', H.s0, String(this.score[0]));
+    set('s1', H.s1, String(this.score[1]));
+    const tl = Math.ceil(this.timeLeft);
+    set('time', H.time, `${Math.floor(tl / 60)}:${String(tl % 60).padStart(2, '0')}`);
+    let turn = '';
+    if (this.state === 'aim') turn = this.possession === 0 ? `SUA VEZ • TOQUE ${this.touches + 1}/2` : `ADVERSÁRIO • TOQUE ${this.touches + 1}/2`;
+    else if (this.state === 'moving') turn = this.kicker === 0 ? 'SEU CHUTE' : 'CHUTE DO ADVERSÁRIO';
+    if (this.timeUp && this.state !== 'ended') turn += ' • ÚLTIMO LANCE';
+    set('turn', H.turn, turn);
+    set('turnCls', H.turn, this.possession === 0 ? 'me' : 'cpu', 'className');
+    const dots = this.state === 'aim' || this.state === 'moving' ? (this.state === 'aim' ? 2 - this.touches : 2 - this.touches) : 0;
+    set('dots', H.dots, '●'.repeat(Math.max(0, dots)) + '○'.repeat(2 - Math.max(0, dots)));
+    const pw = Math.round(this.showPower * 100);
+    if (last.pwv !== pw) { last.pwv = pw; H.power.style.height = pw + '%'; H.power.style.background = `hsl(${120 - pw * 1.2}, 85%, 50%)`; }
+    const kickOn = this.canUserAim();
+    set('kickOn', H.kick, kickOn ? 'on' : '', 'className');
+    this.drawRadar();
+  }
+
+  drawRadar() {
+    const c = this.radarCtx, cv = this.hud.radar;
+    const w = cv.width, h = cv.height, sx = w / (L + 4), sz = h / (W + 4);
+    const X = x => (x + L / 2 + 2) * sx, Z = z => (z + W / 2 + 2) * sz;
+    c.clearRect(0, 0, w, h);
+    c.fillStyle = 'rgba(20,70,25,0.75)'; c.fillRect(0, 0, w, h);
+    c.strokeStyle = 'rgba(255,255,255,0.6)'; c.lineWidth = 1;
+    c.strokeRect(X(-HALF_L), Z(-HALF_W), L * sx, W * sz);
+    c.beginPath(); c.moveTo(X(0), Z(-HALF_W)); c.lineTo(X(0), Z(HALF_W)); c.stroke();
+    c.fillStyle = '#fff'; c.fillRect(X(HALF_L) - 1, Z(-GW / 2), 3, GW * sz); c.fillRect(X(-HALF_L) - 2, Z(-GW / 2), 3, GW * sz);
+    for (const p of this.pins) {
+      c.fillStyle = p.gk ? '#ffe14d' : this.o.kits[p.t].c1;
+      c.strokeStyle = p.t === 0 ? '#ffffff' : '#000000';
+      c.beginPath(); c.arc(X(p.x), Z(p.z), p.gk ? 2.6 : 2.4, 0, Math.PI * 2); c.fill(); c.stroke();
+    }
+    const b = this.ball.p;
+    c.strokeStyle = 'rgba(255,255,255,0.8)';
+    c.beginPath(); c.moveTo(X(b.x), Z(b.z)); c.lineTo(X(b.x + Math.cos(this.yaw) * 10), Z(b.z + Math.sin(this.yaw) * 10)); c.stroke();
+    c.fillStyle = '#fff'; c.strokeStyle = '#000';
+    c.beginPath(); c.arc(X(b.x), Z(b.z), 3, 0, Math.PI * 2); c.fill(); c.stroke();
+  }
+}

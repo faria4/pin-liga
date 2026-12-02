@@ -1,0 +1,9 @@
+{
+  "name": "Pin Liga",
+  "short_name": "Pin Liga",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#0d1b12",
+  "theme_color": "#0d1b12"
+}
