@@ -1,7 +1,6 @@
-import { TEAMS, FORMATION_NAMES } from './data.js';
+import { TEAMS, randomFormation } from './data.js';
 
 const LEVELS_KEY = 'pinliga-levels-v1';
-const LEAGUE_KEY = 'pinliga-league-v1';
 
 export function shuffle(a) {
   for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
@@ -11,11 +10,15 @@ function gauss() { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v 
 function poisson(l) { const L = Math.exp(-l); let k = 0, p = 1; do { k++; p *= Math.random(); } while (p > L); return k - 1; }
 
 // ---------------- Níveis ----------------
-export function defaultLevels() { return Object.fromEntries(TEAMS.map(t => [t.code, { team: 50, gk: 50 }])); }
+export function defaultLevels() { return Object.fromEntries(TEAMS.map(t => [t.code, { team: t.level, gk: t.gkLevel }])); }
 export function loadLevels() {
-  try { const s = JSON.parse(localStorage.getItem(LEVELS_KEY)); if (s) return { ...defaultLevels(), ...s }; } catch (e) { }
-  return null;
+  try {
+    const s = JSON.parse(localStorage.getItem(LEVELS_KEY));
+    if (s) return { ...defaultLevels(), ...s };
+  } catch (e) { }
+  return defaultLevels();
 }
+export function hasSavedLevels() { try { return !!localStorage.getItem(LEVELS_KEY); } catch (e) { return false; } }
 export function saveLevels(lv) { try { localStorage.setItem(LEVELS_KEY, JSON.stringify(lv)); } catch (e) { } }
 
 // ---------------- Tabela de jogos (turno e returno, sorteio aleatório) ----------------
@@ -41,51 +44,57 @@ export function makeSchedule(codes) {
 // ---------------- Simulação CPU x CPU ----------------
 // Gols ~ Poisson. A média depende da diferença entre o ataque (nível do time) e a defesa
 // (nível do time + goleiro) do adversário, com uma "forma do dia" aleatória para permitir zebras.
-export function simulateMatch(levels, h, a) {
+export function simulateMatch(levels, h, a, neutral = false) {
   const H = levels[h], A = levels[a];
   const formH = gauss() * 10, formA = gauss() * 10;
   const atkH = H.team + formH, atkA = A.team + formA;
   const defH = 0.65 * (H.team + formH) + 0.35 * H.gk;
   const defA = 0.65 * (A.team + formA) + 0.35 * A.gk;
-  const lh = Math.min(3.6, Math.max(0.2, 1.25 * Math.exp(0.017 * (atkH - defA)) * 1.08));
-  const la = Math.min(3.6, Math.max(0.2, 1.25 * Math.exp(0.017 * (atkA - defH)) / 1.08));
+  const home = neutral ? 1 : 1.08;
+  const lh = Math.min(3.6, Math.max(0.2, 1.25 * Math.exp(0.017 * (atkH - defA)) * home));
+  const la = Math.min(3.6, Math.max(0.2, 1.25 * Math.exp(0.017 * (atkA - defH)) / home));
   return [Math.min(9, poisson(lh)), Math.min(9, poisson(la))];
 }
 
-// ---------------- Liga ----------------
-export function newLeague(userTeam, formation) {
-  const codes = TEAMS.map(t => t.code);
-  const cpuForm = Object.fromEntries(codes.map(c => [c, FORMATION_NAMES[Math.floor(Math.random() * FORMATION_NAMES.length)]]));
-  return { userTeam, formation, cpuForm, schedule: makeSchedule(codes), round: 0, created: Date.now() };
+// Gol de ouro simulado: devolve 'h' ou 'a'.
+export function simulateGolden(levels, h, a) {
+  const s = c => levels[c].team * 0.7 + levels[c].gk * 0.3;
+  const p = 1 / (1 + Math.exp(-(s(h) - s(a)) / 14));
+  return Math.random() < p ? 'h' : 'a';
 }
-export function loadLeague() { try { return JSON.parse(localStorage.getItem(LEAGUE_KEY)); } catch (e) { return null; } }
-export function saveLeague(lg) { try { localStorage.setItem(LEAGUE_KEY, JSON.stringify(lg)); } catch (e) { } }
-export function clearLeague() { try { localStorage.removeItem(LEAGUE_KEY); } catch (e) { } }
 
-export function userMatch(lg) {
-  const r = lg.schedule[lg.round];
-  if (!r) return null;
-  return r.find(m => m.h === lg.userTeam || m.a === lg.userTeam);
+// ---------------- Liga ----------------
+export function newLeague(codes) {
+  return { codes: codes.slice(), schedule: makeSchedule(codes), round: 0 };
+}
+
+export function userMatchIn(round, user) {
+  return round ? round.find(m => m.h === user || m.a === user) : null;
 }
 
 // Registra o placar do jogo do usuário e simula o restante da rodada.
-export function finishRound(lg, levels, userGoals, oppGoals) {
+export function playLeagueRound(lg, levels, user, ug, og) {
   const r = lg.schedule[lg.round];
   for (const m of r) {
-    if (m.h === lg.userTeam) { m.hg = userGoals; m.ag = oppGoals; }
-    else if (m.a === lg.userTeam) { m.hg = oppGoals; m.ag = userGoals; }
+    if (m.h === user) { m.hg = ug; m.ag = og; }
+    else if (m.a === user) { m.hg = og; m.ag = ug; }
     else { const [x, y] = simulateMatch(levels, m.h, m.a); m.hg = x; m.ag = y; }
   }
   lg.round++;
   return r;
 }
 
+export function simulateWholeLeague(lg, levels) {
+  while (lg.round < lg.schedule.length) playLeagueRound(lg, levels, null, 0, 0);
+}
+
 // Classificação: pontos, saldo de gols, gols marcados, gols sofridos (menos é melhor).
-export function standings(lg) {
-  const t = Object.fromEntries(TEAMS.map(x => [x.code, { code: x.code, P: 0, J: 0, V: 0, E: 0, D: 0, GP: 0, GC: 0, SG: 0 }]));
-  for (const r of lg.schedule) for (const m of r) {
-    if (m.hg === null) continue;
+export function standings(codes, matches) {
+  const t = Object.fromEntries(codes.map(c => [c, { code: c, P: 0, J: 0, V: 0, E: 0, D: 0, GP: 0, GC: 0, SG: 0 }]));
+  for (const m of matches) {
+    if (m.hg === null || m.hg === undefined) continue;
     const H = t[m.h], A = t[m.a];
+    if (!H || !A) continue;
     H.J++; A.J++; H.GP += m.hg; H.GC += m.ag; A.GP += m.ag; A.GC += m.hg;
     if (m.hg > m.ag) { H.V++; A.D++; H.P += 3; }
     else if (m.hg < m.ag) { A.V++; H.D++; A.P += 3; }
@@ -96,3 +105,6 @@ export function standings(lg) {
   list.sort((a, b) => b.P - a.P || b.SG - a.SG || b.GP - a.GP || a.GC - b.GC || a.code.localeCompare(b.code));
   return list;
 }
+export const leagueTable = lg => standings(lg.codes, lg.schedule.flat());
+
+export function formationsFor(codes) { return Object.fromEntries(codes.map(c => [c, randomFormation()])); }

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { FORMATIONS, ROLE_SIZE, keeperColor } from './data.js';
+import { buildStadium } from './stadium.js';
 
 // ---------------- Constantes do campo e da física ----------------
 export const L = 70, W = 46;            // comprimento (x) e largura (z) do campo
@@ -93,6 +94,7 @@ function kitTexture(kit, label) {
   if (kit.pattern === 'stripes') { const w = 512 / (n * 2); g.fillStyle = c2; for (let i = 0; i < n; i++) g.fillRect(i * 2 * w + w, 0, w, 256); }
   else if (kit.pattern === 'hoops') { const h = 256 / n; g.fillStyle = c2; for (let i = 1; i < n; i += 2) g.fillRect(0, i * h, 512, h); }
   else if (kit.pattern === 'tri') { const w = 512 / (n * 3); for (let i = 0; i < n; i++) { g.fillStyle = c2; g.fillRect(i * 3 * w + w, 0, w, 256); g.fillStyle = c3; g.fillRect(i * 3 * w + 2 * w, 0, w, 256); } }
+  else if (kit.pattern === 'trih') { const h = 256 / 9; for (let i = 0; i < 9; i++) { g.fillStyle = [c1, c2, c3][i % 3]; g.fillRect(0, i * h, 512, h + 1); } }
   else if (kit.pattern === 'band') { g.fillStyle = c2; g.fillRect(0, 70, 512, 26); g.fillStyle = c3; g.fillRect(0, 96, 512, 26); }
   else if (kit.pattern === 'sash') { g.fillStyle = c2; for (const off of [0, 256]) { g.beginPath(); g.moveTo(off + 20, 0); g.lineTo(off + 90, 0); g.lineTo(off + 236, 256); g.lineTo(off + 166, 256); g.closePath(); g.fill(); } }
   // calção
@@ -441,7 +443,7 @@ function getRenderer(canvas) {
 export class Match {
   /**
    * o: { canvas, codes:[c0,c1], kits:[k0,k1], formations:[f0,f1], levels:[{team,gk},{team,gk}],
-   *      duration, onEnd(score), onQuit() }
+   *      duration, stadium, stadiumKit, needWinner(score) -> bool (gol de ouro), onEnd(score, golden) }
    */
   constructor(o) {
     this.o = o;
@@ -449,8 +451,8 @@ export class Match {
     this.r = getRenderer(o.canvas);
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x9fd0ff);
-    this.scene.fog = new THREE.Fog(0x9fd0ff, 70, 190);
-    this.cam = new THREE.PerspectiveCamera(56, 16 / 9, 0.1, 400);
+    this.scene.fog = new THREE.Fog(0x9fd0ff, 140, 380);
+    this.cam = new THREE.PerspectiveCamera(56, 16 / 9, 0.1, 600);
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x3d5c2a, 1.6));
     const sun = new THREE.DirectionalLight(0xffffff, 1.8); sun.position.set(25, 50, 15); this.scene.add(sun);
 
@@ -461,11 +463,13 @@ export class Match {
     this.buildBall();
     this.buildPins();
     this.buildAimArrow();
+    if (o.stadium) this.scene.add(buildStadium(o.stadium, o.stadiumKit || o.kits[0], { L, W }));
 
     // estado
     this.score = [0, 0];
     this.timeLeft = o.duration || 90;
     this.timeUp = false;
+    this.golden = false;
     this.state = 'idle';
     this.possession = Math.random() < 0.5 ? 0 : 1;
     this.touches = 0;
@@ -502,7 +506,7 @@ export class Match {
     this.raf = requestAnimationFrame(this.loop);
 
     // a bola entra rolando pela lateral até o centro
-    this.ball.p.set(-4, BALL_R, HALF_W + 4);
+    this.ball.p.set(-4, BALL_R, HALF_W + 2.5);
     this.banner('SAÍDA DE BOLA', 1.6);
     this.startTransition({ x: 0, z: 0 }, 1.8, () => { sfx.whistle(); this.startAim(); });
   }
@@ -721,7 +725,7 @@ export class Match {
   }
 
   startAim() {
-    if (this.timeUp) { this.endMatch(); return; }
+    if (this.maybeEnd()) return;
     this.state = 'aim';
     this.stateT = 0;
     this.powerT = Math.random() * POWER_PERIOD;
@@ -761,7 +765,7 @@ export class Match {
 
   onBallStopped() {
     for (const p of this.pins) { p.vx = 0; p.vz = 0; }
-    if (this.timeUp) { this.endMatch(); return; }
+    if (this.maybeEnd()) return;
     if (this.touches < this.maxTouches) { this.startAim(); return; }
     // inverte a posse e reorganiza
     this.possession = 1 - this.possession;
@@ -791,16 +795,31 @@ export class Match {
   }
 
   afterOut() {
-    if (this.timeUp) { this.endMatch(); return; }
+    if (this.maybeEnd()) return;
     const { team, spot } = this.outInfo;
     this.possession = team; this.touches = 0; this.maxTouches = 2; this.autoYawOn = true;
     this.startTransition(spot, 1.1, () => this.startAim());
   }
 
   afterGoal() {
-    if (this.timeUp) { this.endMatch(); return; }
+    if (this.golden) { this.endMatch(); return; }
+    if (this.maybeEnd()) return;
     this.possession = 1 - this.goalScorer; this.touches = 0; this.maxTouches = 1; this.autoYawOn = true;
     this.startTransition({ x: 0, z: 0 }, 1.8, () => { sfx.whistle(); this.startAim(); });
+  }
+
+  // Tempo esgotado: termina, ou entra no gol de ouro se a partida precisa de um vencedor.
+  maybeEnd() {
+    if (!this.timeUp) return false;
+    if (!this.golden && this.o.needWinner && this.o.needWinner(this.score)) {
+      this.golden = true;
+      this.timeUp = false;
+      sfx.whistle();
+      this.banner('GOL DE OURO!', 2.2, 'small');
+      return false;
+    }
+    this.endMatch();
+    return true;
   }
 
   endMatch() {
@@ -808,7 +827,7 @@ export class Match {
     this.state = 'ended';
     sfx.whistle(); setTimeout(() => sfx.whistle(), 350); setTimeout(() => sfx.whistle(), 700);
     this.banner('FIM DE JOGO', 2.5);
-    setTimeout(() => this.o.onEnd && this.o.onEnd(this.score.slice()), 2300);
+    setTimeout(() => this.o.onEnd && this.o.onEnd(this.score.slice(), this.golden), 2300);
   }
 
   // ---------------- Física ----------------
@@ -884,7 +903,7 @@ export class Match {
           const ev = this.stepPhysics(h, true);
           if (ev) { if (ev.type === 'goal') this.onGoal(ev.side); else this.onOut(ev); break; }
         }
-        if (!this.timeUp) { this.timeLeft -= dt; if (this.timeLeft <= 0) { this.timeLeft = 0; this.timeUp = true; } }
+        if (!this.timeUp && !this.golden) { this.timeLeft -= dt; if (this.timeLeft <= 0) { this.timeLeft = 0; this.timeUp = true; } }
         if (this.state === 'moving') {
           const sp = b.v.length();
           if (sp < 0.05 && b.p.y <= BALL_R + 0.002) { this.stopFrames++; if (this.stopFrames > 5) { b.v.set(0, 0, 0); this.onBallStopped(); } }
@@ -962,12 +981,13 @@ export class Match {
     set('s0', H.s0, String(this.score[0]));
     set('s1', H.s1, String(this.score[1]));
     const tl = Math.ceil(this.timeLeft);
-    set('time', H.time, `${Math.floor(tl / 60)}:${String(tl % 60).padStart(2, '0')}`);
+    set('time', H.time, this.golden ? 'OURO' : `${Math.floor(tl / 60)}:${String(tl % 60).padStart(2, '0')}`);
     let turn = '';
     const tt = this.maxTouches === 1 ? 'TOQUE ÚNICO' : `TOQUE ${this.touches + 1}/2`;
     if (this.state === 'aim') turn = this.possession === 0 ? `SUA VEZ • ${tt}` : (this.plan ? `ADVERSÁRIO • ${tt}` : `ADVERSÁRIO PENSANDO… • ${tt}`);
     else if (this.state === 'moving') turn = this.kicker === 0 ? 'SEU CHUTE' : 'CHUTE DO ADVERSÁRIO';
     if (this.timeUp && this.state !== 'ended') turn += ' • ÚLTIMO LANCE';
+    if (this.golden && this.state !== 'ended') turn += ' • GOL DE OURO';
     set('turn', H.turn, turn);
     set('turnCls', H.turn, this.possession === 0 ? 'me' : 'cpu', 'className');
     const left = this.state === 'aim' || this.state === 'moving' ? Math.max(0, this.maxTouches - this.touches) : 0;

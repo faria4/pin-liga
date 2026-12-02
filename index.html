@@ -21,22 +21,34 @@
         <h1>PIN<span>LIGA</span></h1>
         <p class="sub">Futebol de pinos • 11 contra 11</p>
         <div class="menu-btns">
-          <button id="btnContinue" class="primary">Continuar Liga</button>
-          <button id="btnNewLeague">Nova Liga</button>
+          <button id="btnCareer" class="primary">Carreira</button>
+          <button id="btnCups">Torneios</button>
           <button id="btnFriendly">Amistoso</button>
-          <button id="btnSettings">Configurações (níveis)</button>
+          <button id="btnSettings">Níveis dos times</button>
           <button id="btnFullscreen" class="ghost">Tela cheia</button>
         </div>
       </div>
     </section>
 
+    <!-- CARREIRAS -->
+    <section id="scr-careers" class="screen">
+      <header class="bar"><button class="ghost back" id="careersBack">‹ Menu</button><h2>Carreiras</h2><button class="primary" id="careerNew">+ Nova</button></header>
+      <div id="careerList" class="career-list"></div>
+    </section>
+
     <!-- ESCOLHA DE TIME -->
     <section id="scr-pick" class="screen">
-      <header class="bar"><button class="ghost back" data-back>‹ Voltar</button><h2 id="pickTitle">Escolha seu time</h2><span></span></header>
+      <header class="bar"><button class="ghost back" id="pickBack">‹ Voltar</button><h2 id="pickTitle">Escolha seu time</h2><span></span></header>
       <div class="pick-body">
-        <div id="teamGrid" class="team-grid"></div>
+        <div class="pick-left">
+          <div id="pickTabs" class="tabs"></div>
+          <div id="teamGrid" class="team-grid"></div>
+        </div>
         <div id="formWrap" class="form-wrap">
-          <h3>Esquema tático</h3>
+          <label id="careerNameWrap" class="name-field">Nome da carreira
+            <input id="careerName" maxlength="28" placeholder="Minha carreira">
+          </label>
+          <h3 id="formTitle">Esquema tático</h3>
           <div id="formGrid" class="form-grid"></div>
           <canvas id="formPreview" width="220" height="150"></canvas>
           <button id="pickNext" class="primary" disabled>Continuar</button>
@@ -46,35 +58,35 @@
 
     <!-- NÍVEIS -->
     <section id="scr-levels" class="screen">
-      <header class="bar"><button class="ghost back" id="levelsBack">‹ Voltar</button><h2>Níveis dos times (0–100)</h2><span></span></header>
-      <p class="hint">Time: precisão dos chutes e velocidade dos pinos na defesa. Goleiro: velocidade do goleiro.</p>
+      <header class="bar"><button class="ghost back" id="levelsBack">‹ Voltar</button><h2 id="levelsTitle">Níveis dos times (0–100)</h2><button id="lvSave" class="primary">Salvar</button></header>
       <div class="levels-tools">
-        <button id="lvRandom" class="ghost">Aleatório</button>
-        <button id="lvAll50" class="ghost">Todos 50</button>
-        <button id="lvSave" class="primary">Salvar</button>
+        <div id="levelsTabs" class="tabs"></div>
+        <span class="grow"></span>
+        <button id="lvDefault" class="ghost small">Padrão</button>
+        <button id="lvRandom" class="ghost small">Aleatório</button>
+        <button id="lvAll50" class="ghost small">Todos 50</button>
       </div>
+      <p class="hint">Time: precisão dos chutes e velocidade dos pinos na defesa. Goleiro: velocidade do goleiro.</p>
       <div id="levelsList" class="levels-list"></div>
     </section>
 
-    <!-- LIGA -->
+    <!-- HUB (carreira / torneio) -->
     <section id="scr-hub" class="screen">
-      <header class="bar"><button class="ghost back" id="hubMenu">‹ Menu</button><h2 id="hubTitle">Liga</h2><button class="ghost" id="hubSettings">Níveis</button></header>
+      <header class="bar"><button class="ghost back" id="hubBack">‹ Menu</button><h2 id="hubTitle">Liga</h2><button class="ghost" id="hubSettings">Níveis</button></header>
       <div class="hub-body">
         <div class="hub-left">
           <div id="nextCard" class="card"></div>
-          <div class="card">
-            <label class="row">Seu esquema
+          <div class="card" id="actionCard">
+            <label class="row" id="formRow">Seu esquema
               <select id="hubForm"></select>
             </label>
-            <div class="row-btns">
-              <button id="hubPlay" class="primary">Jogar</button>
-              <button id="hubSim">Simular</button>
-            </div>
+            <div class="row-btns" id="hubBtns"></div>
           </div>
           <div class="card"><h3 id="lastTitle">Última rodada</h3><div id="lastResults" class="results"></div></div>
         </div>
         <div class="hub-right card">
-          <table id="table" class="table"></table>
+          <div id="hubTabs" class="tabs sticky"></div>
+          <div id="hubPanel"></div>
         </div>
       </div>
     </section>
@@ -88,6 +100,7 @@
           <span id="hTime" class="time">1:30</span>
           <span id="hS1" class="sc">0</span><span id="hT1" class="tcode">PAL</span>
         </div>
+        <div id="hAgg"></div>
         <div id="hTurn"></div>
         <div id="hDots">●●</div>
         <button id="pauseBtn" class="hud-btn">II</button>

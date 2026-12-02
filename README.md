@@ -2,24 +2,37 @@
 
 Jogo de futebol de pinos em 3D para celular (na horizontal), feito com HTML + JavaScript + Three.js. Não precisa de instalação nem de build.
 
+**Jogar:** https://faria4.github.io/pin-liga/
+
 ## Como jogar
 
 - **Arraste em qualquer lugar da tela** para girar a câmera 360° ao redor da bola. A bola sai na direção para onde a câmera aponta.
 - A **barra de força** sobe e desce rápido. Toque em **CHUTAR** (ou aperte espaço) no momento certo. Quanto mais força, mais longe e mais alto a bola vai.
-- Cada time tem **2 toques** por posse. O segundo chute só é liberado quando a bola para. Depois dos dois toques a posse passa para o adversário e os pinos voltam para a formação.
+- Cada time tem **2 toques** por posse. A saída de bola (início do jogo e depois de cada gol) tem **1 toque**. O próximo chute só é liberado quando a bola para.
 - Só os pinos do time que está defendendo se mexem, tentando bloquear a trajetória da bola. O goleiro anda de um lado para o outro.
-- **Lateral**: se a bola sai direto, a posse é do adversário. Se ela bateu num pino adversário antes de sair, a posse continua com você (e vice-versa). Escanteio e tiro de meta seguem a mesma lógica.
-- O gol só vale quando a bola cruza a linha por completo.
+- **Lateral, escanteio e tiro de meta** seguem o último toque. O gol só vale quando a bola cruza a linha por completo.
 - Cada partida tem 1min30s. O relógio só corre com a bola em movimento.
+- **Gol de ouro:** quando um jogo precisa de vencedor (final, ou volta de mata-mata empatada no agregado), o jogo continua até alguém marcar.
 
-## Liga
+## Modos
 
-- 20 times, turno e returno (38 rodadas), com os confrontos sorteados.
-- Antes de começar, você define o **nível do time** (precisão dos chutes e velocidade da defesa) e o **nível do goleiro** (velocidade) de cada clube, de 0 a 100. Dá para mudar depois em *Níveis*.
-- Os jogos entre a CPU são simulados a partir desses níveis. O time mais forte tende a ganhar, mas pode haver zebra.
-- Critérios da tabela: pontos (3/1/0), saldo de gols, gols marcados e gols sofridos.
+- **Carreira**: escolha um time da Série A ou B e jogue as 38 rodadas do Brasileirão.
+  - Série A: 1º–4º vão para a Libertadores, 5º–10º para a Sul-Americana e 17º–20º caem.
+  - Série B: 1º–4º sobem.
+  - Depois do campeonato vem a Copa do Brasil, e a Libertadores ou a Sul-Americana se você se classificou. Depois disso começa a próxima temporada.
+  - Dá para ter várias carreiras e apagar as que não quiser.
+- **Torneios**: Copa do Brasil, Libertadores e Sul-Americana avulsas.
+  - Cada uma tem 32 times. Na fase de grupos são 8 grupos de 4, em turno único.
+  - Oitavas, quartas e semifinal são em ida e volta, sem gol qualificado. A final é em jogo único.
+- **Amistoso**: qualquer time contra qualquer time.
 
-Os clubes aparecem só com as iniciais e cores aproximadas, sem escudos nem marcas.
+Cada time joga em casa num estádio simples, inspirado no estádio real do clube. É só decoração e não interfere no jogo.
+
+## Times e níveis
+
+São 107 clubes: Série A, Série B e clubes de Argentina, Uruguai, Paraguai, Chile, Colômbia, Equador, Peru, Bolívia e Venezuela. Aparecem só as iniciais e cores aproximadas, sem escudos nem marcas.
+
+Cada clube tem um **nível do time** (precisão dos chutes e velocidade da defesa) e um **nível do goleiro** (velocidade), de 0 a 100. O jogo pede para você conferir os níveis antes de começar uma carreira ou um torneio. Os jogos entre a CPU são simulados a partir desses níveis: o mais forte tende a ganhar, mas pode haver zebra.
 
 ## Rodar localmente
 
