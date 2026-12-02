@@ -16,7 +16,7 @@ const POWER_PERIOD = 1.1;               // segundos para a barra subir e descer
 const ZSCALE = HALF_W * 0.8;
 // Velocidade e tempo de reação dos pinos/goleiro em função do nível (0..100)
 const pinSpeed = lv => 1.6 + 5.4 * lv / 100;
-const gkSpeed = lv => 1.0 + 2.8 * lv / 100;
+const gkSpeed = lv => 1.4 + 3.6 * lv / 100;
 const pinReact = lv => 0.5 - 0.3 * lv / 100;
 const gkReact = lv => 0.55 - 0.3 * lv / 100;
 
@@ -157,6 +157,273 @@ function gridLines(w, h, nw, nh, mat) {
   return new THREE.LineSegments(geo, mat);
 }
 
+// =====================================================================
+//  Mundo físico compartilhado: a partida real e as simulações da IA usam
+//  exatamente o mesmo código (bola, colisões, defesa automática, regras).
+//  w = { ball:{p,v}, pins:[...], mouth, lastTouch, kicker, t, levels:[{team,gk},{team,gk}], onHit }
+// =====================================================================
+const POSTS = [];
+for (const s of [1, -1]) {
+  const x = s * HALF_L;
+  POSTS.push([x, 0, -GW / 2, x, GH, -GW / 2], [x, 0, GW / 2, x, GH, GW / 2], [x, GH, -GW / 2, x, GH, GW / 2]);
+}
+
+// Colisão bola x cápsula (segmento com raio). Retorna a velocidade de impacto (0 = sem contato).
+function capsuleHit(ball, ax, ay, az, bx, by, bz, rad, ovx, ovz, e) {
+  const p = ball.p, v = ball.v;
+  const dx = bx - ax, dy = by - ay, dz = bz - az, dd = dx * dx + dy * dy + dz * dz;
+  let t = dd > 0 ? ((p.x - ax) * dx + (p.y - ay) * dy + (p.z - az) * dz) / dd : 0;
+  t = clamp(t, 0, 1);
+  const cx = ax + dx * t, cy = ay + dy * t, cz = az + dz * t;
+  let nx = p.x - cx, ny = p.y - cy, nz = p.z - cz;
+  const d2 = nx * nx + ny * ny + nz * nz, md = rad + BALL_R;
+  if (d2 >= md * md) return 0;
+  const dist = Math.sqrt(d2);
+  if (dist < 1e-6) { nx = 1; ny = 0; nz = 0; } else { nx /= dist; ny /= dist; nz /= dist; }
+  p.x = cx + nx * md; p.y = Math.max(BALL_R, cy + ny * md); p.z = cz + nz * md;
+  const rvx = v.x - ovx, rvy = v.y, rvz = v.z - ovz;
+  const vn = rvx * nx + rvy * ny + rvz * nz;
+  if (vn >= 0) return 0.001;
+  v.x -= (1 + e) * vn * nx; v.y -= (1 + e) * vn * ny; v.z -= (1 + e) * vn * nz;
+  const tx = rvx - vn * nx, ty = rvy - vn * ny, tz = rvz - vn * nz; // atrito tangencial leve
+  v.x -= tx * 0.08; v.y -= ty * 0.08; v.z -= tz * 0.08;
+  return -vn;
+}
+
+function moveToward(pin, tx, tz, sp, h, k) {
+  const dx = tx - pin.x, dz = tz - pin.z, d = Math.hypot(dx, dz);
+  let dvx = 0, dvz = 0;
+  if (d > 0.02) { const m = Math.min(sp, d * 6) / d; dvx = dx * m; dvz = dz * m; }
+  pin.vx += (dvx - pin.vx) * k; pin.vz += (dvz - pin.vz) * k;
+  pin.x += pin.vx * h; pin.z += pin.vz * h;
+}
+
+// Pinos do time que defende se movem para bloquear a trajetória da bola.
+function updateDefense(w, h) {
+  const def = 1 - w.kicker;
+  const lv = w.levels[def];
+  const sp = pinSpeed(lv.team), gsp = gkSpeed(lv.gk);
+  const pinOn = w.t > pinReact(lv.team), gkOn = w.t > gkReact(lv.gk);
+  const b = w.ball.p, v = w.ball.v;
+  const s = Math.hypot(v.x, v.z);
+  const k = 1 - Math.exp(-9 * h);
+  for (const pin of w.pins) {
+    if (pin.t !== def) continue;
+    if (pin.gk) {
+      if (!gkOn) continue;
+      let zt;
+      const towards = Math.abs(v.x) > 0.5 && (pin.hx - b.x) * v.x > 0;
+      if (towards) zt = b.z + v.z * ((pin.hx - b.x) / v.x);
+      else zt = b.z * 0.12;
+      zt = clamp(zt, -GW / 2 + pin.r * 0.7, GW / 2 - pin.r * 0.7);
+      moveToward(pin, pin.hx, zt, gsp, h, k);
+      continue;
+    }
+    if (!pinOn) continue;
+    if (s > 1.0) {
+      const dx = v.x / s, dz = v.z / s;
+      const tp = (pin.x - b.x) * dx + (pin.z - b.z) * dz;
+      let tx, tz;
+      if (tp > -0.5) { const tt = Math.max(tp, 0); tx = b.x + dx * tt; tz = b.z + dz * tt; }
+      else { tx = pin.x; tz = pin.z; }
+      const ox = tx - pin.hx, oz = tz - pin.hz, od = Math.hypot(ox, oz);
+      if (od > REACH) { tx = pin.hx + ox / od * REACH; tz = pin.hz + oz / od * REACH; }
+      moveToward(pin, tx, tz, sp, h, k);
+    } else if (pin.vx || pin.vz) {
+      pin.vx *= 1 - k; pin.vz *= 1 - k;
+      pin.x += pin.vx * h; pin.z += pin.vz * h;
+    }
+  }
+  // separação simples entre pinos
+  for (const a of w.pins) {
+    if (a.t !== def || a.gk) continue;
+    for (const c of w.pins) {
+      if (c === a) continue;
+      const dx = a.x - c.x, dz = a.z - c.z, md = a.r + c.r + 0.05;
+      if (Math.abs(dx) > md || Math.abs(dz) > md) continue;
+      const d = Math.hypot(dx, dz);
+      if (d < md && d > 1e-4) { a.x = c.x + dx / d * md; a.z = c.z + dz / d * md; }
+    }
+  }
+}
+
+function netConstraint(w, s) {
+  const p = w.ball.p, v = w.ball.v;
+  if (s * p.x <= HALF_L) return;
+  const back = HALF_L + GD;
+  if (s * p.x + BALL_R > back) { p.x = s * (back - BALL_R); if (s * v.x > 0) v.x = -v.x * 0.12; v.y *= 0.6; v.z *= 0.6; }
+  if (Math.abs(p.z) + BALL_R > GW / 2) { p.z = Math.sign(p.z) * (GW / 2 - BALL_R); v.z = -v.z * 0.12; v.x *= 0.7; }
+  if (p.y + BALL_R > GH) { p.y = GH - BALL_R; if (v.y > 0) v.y = -v.y * 0.1; }
+}
+
+// Um passo de física. Com detect=true os defensores se movem e eventos (gol/saída) são retornados.
+function worldStep(w, h, detect) {
+  const b = w.ball, p = b.p;
+  const prevX = p.x;
+  if (detect) { w.t += h; updateDefense(w, h); }
+  integrateFree(p, b.v, h);
+  for (const pin of w.pins) {
+    if (Math.abs(pin.x - p.x) > 1.6 || Math.abs(pin.z - p.z) > 1.6) continue;
+    const imp = capsuleHit(b, pin.x, 0, pin.z, pin.x, pin.h - pin.r, pin.z, pin.r, pin.vx, pin.vz, 0.55);
+    if (imp) { w.lastTouch = pin.t; if (imp > 0.6 && w.onHit) w.onHit('hit', imp); }
+  }
+  if (Math.abs(p.x) > HALF_L - 1.5) {
+    for (const s of POSTS) {
+      const imp = capsuleHit(b, s[0], s[1], s[2], s[3], s[4], s[5], POST_R, 0, 0, 0.7);
+      if (imp > 0.5 && w.onHit) w.onHit('post', imp);
+    }
+  }
+  if (prevX < HALF_L && p.x >= HALF_L) w.mouth = (Math.abs(p.z) < GW / 2 && p.y < GH) ? 1 : 0;
+  if (prevX > -HALF_L && p.x <= -HALF_L) w.mouth = (Math.abs(p.z) < GW / 2 && p.y < GH) ? -1 : 0;
+  if (w.mouth) {
+    if (w.mouth * p.x < HALF_L - 0.05) w.mouth = 0;
+    else netConstraint(w, w.mouth);
+  }
+  if (!detect) return null;
+  if (w.mouth && w.mouth * p.x - BALL_R > HALF_L) return { type: 'goal', side: w.mouth };
+  if (Math.abs(p.z) - BALL_R > HALF_W) return { type: 'side' };
+  if (!w.mouth && Math.abs(p.x) - BALL_R > HALF_L) return { type: 'end', side: Math.sign(p.x) };
+  return null;
+}
+
+// Quem recomeça e de onde, depois que a bola sai.
+function restartFor(w, ev) {
+  const p = w.ball.p;
+  if (ev.type === 'side') {
+    return { team: 1 - w.lastTouch, label: 'LATERAL', spot: { x: clamp(p.x, -HALF_L + 1, HALF_L - 1), z: Math.sign(p.z) * (HALF_W - 0.6) } };
+  }
+  const s = ev.side, defTeam = s > 0 ? 1 : 0; // quem defende o gol desse lado
+  if (w.lastTouch === defTeam) return { team: 1 - defTeam, label: 'ESCANTEIO', spot: { x: s * (HALF_L - 0.6), z: (p.z >= 0 ? 1 : -1) * (HALF_W - 0.6) } };
+  return { team: defTeam, label: 'TIRO DE META', spot: { x: s * (HALF_L - 5), z: (p.z >= 0 ? 1 : -1) * 4 } };
+}
+
+// ---------------- IA ----------------
+// Erro de execução (mira/força) em função do nível do time.
+export const aimError = lv => { const e = 1 - lv / 100; return { yaw: 0.006 + e * 0.08, power: 0.008 + e * 0.07 }; };
+
+function cloneWorld(src) {
+  return {
+    ball: { p: { x: src.ball.p.x, y: BALL_R, z: src.ball.p.z }, v: { x: 0, y: 0, z: 0 } },
+    pins: src.pins.map(p => ({ t: p.t, gk: p.gk, r: p.r, h: p.h, hx: p.hx, hz: p.hz, x: p.x, z: p.z, vx: 0, vz: 0 })),
+    mouth: 0, lastTouch: 0, kicker: 0, t: 0, levels: src.levels, onHit: null,
+  };
+}
+
+// Simula um chute inteiro (com defesa, colisões e regras) e devolve o resultado.
+const SIM_DT = 1 / 75;
+function simulateKick(base, team, yaw, power) {
+  const w = cloneWorld(base);
+  w.kicker = team; w.lastTouch = team;
+  const v = kickVelocity(power, yaw);
+  w.ball.v.x = v.x; w.ball.v.y = v.y; w.ball.v.z = v.z; w.ball.p.y = BALL_R + 0.001;
+  for (let i = 0; i < 9 / SIM_DT; i++) {
+    const ev = worldStep(w, SIM_DT, true);
+    if (ev) return { ev, w };
+    const bv = w.ball.v;
+    if (bv.x * bv.x + bv.y * bv.y + bv.z * bv.z < 0.0025 && w.ball.p.y <= BALL_R + 0.002) break;
+  }
+  return { ev: { type: 'stop' }, w };
+}
+
+// Quão bom é ter a bola parada em p (com os pinos onde estão) para o próximo chute do time.
+function shotQuality(w, team) {
+  const d = team === 0 ? 1 : -1, gx = d * HALF_L, p = w.ball.p;
+  const depth = d * (gx - p.x);
+  if (depth < 1.2) return 0;
+  const D = Math.hypot(depth, p.z);
+  let open = 0;
+  const N = 11;
+  for (let i = 0; i < N; i++) {
+    const zt = -GW / 2 + 0.45 + (GW - 0.9) * i / (N - 1);
+    const sx = gx - p.x, sz = zt - p.z, sl = sx * sx + sz * sz;
+    let blocked = false;
+    for (const pin of w.pins) {
+      const t = ((pin.x - p.x) * sx + (pin.z - p.z) * sz) / sl;
+      if (t <= 0 || t >= 1.02) continue;
+      const qx = p.x + sx * t - pin.x, qz = p.z + sz * t - pin.z, rr = pin.r + BALL_R + 0.2;
+      if (qx * qx + qz * qz < rr * rr) { blocked = true; break; }
+    }
+    if (!blocked) open++;
+  }
+  const dist = clamp(1.25 - D / 30, 0, 1);
+  const ang = clamp(1.25 * depth / D, 0, 1);
+  return 0.65 * (open / N) * dist * ang;
+}
+
+// Valor (≈ "chance de gol x 100") do resultado de um chute para o time.
+function evalOutcome(res, team, lastTouch) {
+  const { ev, w } = res;
+  const d = team === 0 ? 1 : -1;
+  const prog = x => clamp((d * x + HALF_L) / L, 0, 1);  // 0 = próprio gol, 1 = gol adversário
+  if (ev.type === 'goal') return (ev.side > 0 ? 0 : 1) === team ? 100 : -100;
+  if (ev.type === 'side' || ev.type === 'end') {
+    const r = restartFor(w, ev), mine = r.team === team, u = prog(r.spot.x);
+    if (r.label === 'ESCANTEIO') return mine ? 26 : -30;
+    if (r.label === 'TIRO DE META') return mine ? 2 : -3;
+    return mine ? 3 + 15 * u * u : -(3 + 15 * (1 - u) * (1 - u)); // lateral
+  }
+  const p = w.ball.p, u = prog(p.x);
+  if (lastTouch) {
+    // a posse vai para o adversário onde a bola parou: quanto mais perto do nosso gol, pior
+    const c = 1 - 0.4 * Math.min(1, Math.abs(p.z) / HALF_W);
+    return -(3 + 24 * (1 - u) * (1 - u) * c);
+  }
+  // ainda temos mais um toque: vale a chance de gol a partir dali
+  const q = shotQuality(w, team);
+  return 100 * q - 3 * (1 - q) + 5 * u;
+}
+
+// Planejador: testa centenas de chutes, depois confere os melhores com o erro de execução do time.
+// É um gerador para poder ser processado em pedaços, sem travar a animação.
+function* planner(src, team, lastTouch) {
+  const base = cloneWorld(src);
+  const bp = base.ball.p;
+  const d = team === 0 ? 1 : -1, gx = d * HALF_L;
+  const err = aimError(src.levels[team].team);
+  const cands = [];
+  const test = (yaw, power) => {
+    const r = simulateKick(base, team, yaw, power);
+    cands.push({ yaw, power, val: evalOutcome(r, team, lastTouch), kind: r.ev.type });
+  };
+  // 1) chutes ao gol: varre a boca do gol (cantos incluídos) com várias forças
+  const depth = d * (gx - bp.x);
+  if (depth > 1.5 && Math.hypot(depth, bp.z) < 55) {
+    for (let zt = -GW / 2 + 0.3; zt <= GW / 2 - 0.3 + 1e-6; zt += 0.35) {
+      const yaw = Math.atan2(zt - bp.z, gx - bp.x);
+      for (let pw = 0.04; pw <= 1.0001; pw += 0.035) { test(yaw, pw); yield; }
+    }
+  }
+  // 2) jogadas: avançar, buscar espaço, tabelar no adversário para ganhar lateral/escanteio
+  const gy = Math.atan2(-bp.z * 0.5, gx - bp.x);
+  for (let a = -120; a <= 120; a += 5) {
+    const yaw = gy + a * Math.PI / 180;
+    for (let pw = 0.06; pw <= 1.0001; pw += 0.08) { test(yaw, pw); yield; }
+  }
+  // 3) robustez: os melhores candidatos são re-simulados com o erro de mira do time
+  cands.sort((a, b) => b.val - a.val);
+  const top = [];
+  for (const c of cands) {
+    if (top.length >= 10) break;
+    if (top.some(t => Math.abs(angDiff(t.yaw, c.yaw)) < 0.012 && Math.abs(t.power - c.power) < 0.035)) continue;
+    top.push(c);
+  }
+  const ys = Math.max(err.yaw, 0.012), ps = Math.max(err.power, 0.015);
+  let best = top[0] || { yaw: gy, power: 0.4, val: 0 };
+  let bestScore = -Infinity;
+  for (const c of top) {
+    let sum = 0;
+    const K = 6;
+    for (let k = 0; k < K; k++) {
+      const r = simulateKick(base, team, c.yaw + gauss() * ys, clamp(c.power + gauss() * ps, 0.02, 1));
+      sum += evalOutcome(r, team, lastTouch);
+      yield;
+    }
+    const score = 0.25 * c.val + 0.75 * (sum / K);
+    if (score > bestScore) { bestScore = score; best = c; }
+  }
+  return { yaw: best.yaw, power: best.power, kind: best.kind, score: bestScore };
+}
+
 let sharedRenderer = null;
 function getRenderer(canvas) {
   if (!sharedRenderer) {
@@ -203,6 +470,11 @@ export class Match {
     this.possession = Math.random() < 0.5 ? 0 : 1;
     this.touches = 0;
     this.lastTouch = this.possession;
+    this.kicker = this.possession;
+    this.maxTouches = 1;
+    this.t = 0;
+    this.levels = o.levels;
+    this.onHit = (type, imp) => (type === 'post' ? sfx.post() : sfx.hit(imp));
     this.yaw = 0; this.autoYaw = 0; this.autoYawOn = true;
     this.power = 0; this.powerT = 0; this.showPower = 0;
     this.mouth = 0;
@@ -254,7 +526,6 @@ export class Match {
   }
 
   buildGoals() {
-    this.posts = [];
     const postMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     const netMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45 });
     for (const s of [1, -1]) {
@@ -262,11 +533,9 @@ export class Match {
       for (const zs of [-1, 1]) {
         const post = new THREE.Mesh(new THREE.CylinderGeometry(POST_R, POST_R, GH, 12), postMat);
         post.position.set(x, GH / 2, zs * GW / 2); this.scene.add(post);
-        this.posts.push([x, 0, zs * GW / 2, x, GH, zs * GW / 2]);
       }
       const bar = new THREE.Mesh(new THREE.CylinderGeometry(POST_R, POST_R, GW + 2 * POST_R, 12), postMat);
       bar.rotation.x = Math.PI / 2; bar.position.set(x, GH, 0); this.scene.add(bar);
-      this.posts.push([x, GH, -GW / 2, x, GH, GW / 2]);
       // rede
       const back = gridLines(GW, GH, 20, 8, netMat); back.rotation.y = Math.PI / 2; back.position.set(x + s * GD, GH / 2, 0);
       const top = gridLines(GD, GW, 6, 20, netMat); top.rotation.x = Math.PI / 2; top.position.set(x + s * GD / 2, GH, 0);
@@ -462,16 +731,14 @@ export class Match {
       if (this.touches === 0 || this.autoYawOn) { this.autoYaw = this.goalYaw(0); this.autoYawOn = true; }
       else this.autoYawOn = false;
     } else {
-      this.plan = this.cpuPlan();
-      this.cpuStartYaw = this.yaw;
+      this.startPlanning();
     }
   }
 
   userKick() {
     if (!this.canUserAim() || this.stateT < 0.15) return;
-    const lv = this.o.levels[0].team;
-    const err = gauss() * (1 - lv / 100) * 0.045;
-    this.kick(0, this.power, this.yaw + err);
+    const err = aimError(this.o.levels[0].team);
+    this.kick(0, this.power, this.yaw + gauss() * err.yaw * 0.6);
   }
 
   kick(team, power, yaw) {
@@ -483,6 +750,7 @@ export class Match {
     this.kicker = team;
     this.touches++;
     this.mouth = 0;
+    this.t = 0;
     this.stopFrames = 0;
     this.state = 'moving';
     this.stateT = 0;
@@ -494,10 +762,11 @@ export class Match {
   onBallStopped() {
     for (const p of this.pins) { p.vx = 0; p.vz = 0; }
     if (this.timeUp) { this.endMatch(); return; }
-    if (this.touches < 2) { this.startAim(); return; }
+    if (this.touches < this.maxTouches) { this.startAim(); return; }
     // inverte a posse e reorganiza
     this.possession = 1 - this.possession;
     this.touches = 0;
+    this.maxTouches = 2;
     this.autoYawOn = true;
     this.banner(this.possession === 0 ? 'SUA POSSE' : 'POSSE DO ADVERSÁRIO', 1.1, 'small');
     this.startTransition(null, 0.9, () => this.startAim());
@@ -515,40 +784,22 @@ export class Match {
 
   onOut(ev) {
     this.state = 'out'; this.stateT = 0;
-    const p = this.ball.p;
-    let team, spot, label;
-    if (ev.type === 'side') {
-      team = 1 - this.lastTouch;
-      spot = { x: clamp(p.x, -HALF_L + 1, HALF_L - 1), z: Math.sign(p.z) * (HALF_W - 0.6) };
-      label = 'LATERAL';
-    } else {
-      const s = ev.side;                 // linha de fundo do lado s
-      const defTeam = s > 0 ? 1 : 0;     // quem defende esse gol
-      if (this.lastTouch === defTeam) {
-        team = 1 - defTeam;
-        spot = { x: s * (HALF_L - 0.6), z: (p.z >= 0 ? 1 : -1) * (HALF_W - 0.6) };
-        label = 'ESCANTEIO';
-      } else {
-        team = defTeam;
-        spot = { x: s * (HALF_L - 5), z: (p.z >= 0 ? 1 : -1) * 4 };
-        label = 'TIRO DE META';
-      }
-    }
-    this.outInfo = { team, spot };
+    const r = restartFor(this, ev);
+    this.outInfo = r;
     sfx.whistle();
-    this.banner(label + (team === 0 ? ' • SUA BOLA' : ' • ADVERSÁRIO'), 1.6, 'small');
+    this.banner(r.label + (r.team === 0 ? ' • SUA BOLA' : ' • ADVERSÁRIO'), 1.6, 'small');
   }
 
   afterOut() {
     if (this.timeUp) { this.endMatch(); return; }
     const { team, spot } = this.outInfo;
-    this.possession = team; this.touches = 0; this.autoYawOn = true;
+    this.possession = team; this.touches = 0; this.maxTouches = 2; this.autoYawOn = true;
     this.startTransition(spot, 1.1, () => this.startAim());
   }
 
   afterGoal() {
     if (this.timeUp) { this.endMatch(); return; }
-    this.possession = 1 - this.goalScorer; this.touches = 0; this.autoYawOn = true;
+    this.possession = 1 - this.goalScorer; this.touches = 0; this.maxTouches = 1; this.autoYawOn = true;
     this.startTransition({ x: 0, z: 0 }, 1.8, () => { sfx.whistle(); this.startAim(); });
   }
 
@@ -561,222 +812,29 @@ export class Match {
   }
 
   // ---------------- Física ----------------
-  stepPhysics(h, detect) {
-    const b = this.ball;
-    const prevX = b.p.x;
-    if (detect && this.state === 'moving') this.updateDefense(h);
-    integrateFree(b.p, b.v, h);
-    // pinos
-    for (const pin of this.pins) {
-      if (Math.abs(pin.x - b.p.x) > 2 || Math.abs(pin.z - b.p.z) > 2) continue;
-      const imp = this.capsule(pin.x, 0, pin.z, pin.x, pin.h - pin.r, pin.z, pin.r, pin.vx, pin.vz, 0.55);
-      if (imp) { this.lastTouch = pin.t; if (imp > 0.6) sfx.hit(imp); }
-    }
-    // traves
-    for (const s of this.posts) {
-      if (Math.abs(s[0] - b.p.x) > 1.5) continue;
-      const imp = this.capsule(s[0], s[1], s[2], s[3], s[4], s[5], POST_R, 0, 0, 0.7);
-      if (imp > 0.5) sfx.post();
-    }
-    // linha do gol / rede
-    const p = b.p;
-    for (const s of [1, -1]) {
-      if (s * prevX < HALF_L && s * p.x >= HALF_L) this.mouth = (Math.abs(p.z) < GW / 2 && p.y < GH) ? s : 0;
-    }
-    if (this.mouth) {
-      const s = this.mouth;
-      if (s * p.x < HALF_L - 0.05) this.mouth = 0;
-      else this.netConstraint(s);
-    }
-    if (!detect) return null;
-    if (this.mouth && this.mouth * p.x - BALL_R > HALF_L) return { type: 'goal', side: this.mouth };
-    if (Math.abs(p.z) - BALL_R > HALF_W) return { type: 'side' };
-    if (!this.mouth && Math.abs(p.x) - BALL_R > HALF_L) return { type: 'end', side: Math.sign(p.x) };
-    return null;
-  }
-
-  netConstraint(s) {
-    const p = this.ball.p, v = this.ball.v;
-    if (s * p.x <= HALF_L) return;
-    const back = HALF_L + GD;
-    if (s * p.x + BALL_R > back) { p.x = s * (back - BALL_R); if (s * v.x > 0) v.x = -v.x * 0.12; v.y *= 0.6; v.z *= 0.6; }
-    if (Math.abs(p.z) + BALL_R > GW / 2) { p.z = Math.sign(p.z) * (GW / 2 - BALL_R); v.z = -v.z * 0.12; v.x *= 0.7; }
-    if (p.y + BALL_R > GH) { p.y = GH - BALL_R; if (v.y > 0) v.y = -v.y * 0.1; }
-  }
-
-  // Colisão bola x cápsula (segmento com raio). Retorna a velocidade de impacto (0 = sem contato).
-  capsule(ax, ay, az, bx, by, bz, rad, ovx, ovz, e) {
-    const p = this.ball.p, v = this.ball.v;
-    const dx = bx - ax, dy = by - ay, dz = bz - az, dd = dx * dx + dy * dy + dz * dz;
-    let t = dd > 0 ? ((p.x - ax) * dx + (p.y - ay) * dy + (p.z - az) * dz) / dd : 0;
-    t = clamp(t, 0, 1);
-    const cx = ax + dx * t, cy = ay + dy * t, cz = az + dz * t;
-    let nx = p.x - cx, ny = p.y - cy, nz = p.z - cz;
-    const dist = Math.hypot(nx, ny, nz), md = rad + BALL_R;
-    if (dist >= md) return 0;
-    if (dist < 1e-6) { nx = 1; ny = 0; nz = 0; } else { nx /= dist; ny /= dist; nz /= dist; }
-    p.x = cx + nx * md; p.y = Math.max(BALL_R, cy + ny * md); p.z = cz + nz * md;
-    const rvx = v.x - ovx, rvy = v.y, rvz = v.z - ovz;
-    const vn = rvx * nx + rvy * ny + rvz * nz;
-    if (vn >= 0) return 0.001;
-    v.x -= (1 + e) * vn * nx; v.y -= (1 + e) * vn * ny; v.z -= (1 + e) * vn * nz;
-    // atrito tangencial leve
-    const tx = rvx - vn * nx, ty = rvy - vn * ny, tz = rvz - vn * nz;
-    v.x -= tx * 0.08; v.y -= ty * 0.08; v.z -= tz * 0.08;
-    return -vn;
-  }
-
-  // Pinos do time que defende se movem para bloquear a trajetória da bola.
-  updateDefense(h) {
-    const def = 1 - this.kicker;
-    const lv = this.o.levels[def];
-    const sp = pinSpeed(lv.team);
-    const gsp = gkSpeed(lv.gk);
-    const pinOn = this.stateT > pinReact(lv.team), gkOn = this.stateT > gkReact(lv.gk);
-    const b = this.ball.p, v = this.ball.v;
-    const s = Math.hypot(v.x, v.z);
-    const k = 1 - Math.exp(-9 * h);
-    for (const pin of this.pins) {
-      if (pin.t !== def) continue;
-      if (pin.gk) {
-        if (!gkOn) continue;
-        let zt;
-        const towards = Math.abs(v.x) > 0.5 && (pin.hx - b.x) * v.x > 0;
-        if (towards) zt = b.z + v.z * ((pin.hx - b.x) / v.x);
-        else zt = b.z * 0.12;
-        zt = clamp(zt, -GW / 2 + pin.r * 0.7, GW / 2 - pin.r * 0.7);
-        this.moveToward(pin, pin.hx, zt, gsp, h, k);
-        continue;
-      }
-      if (!pinOn) continue;
-      if (s > 1.0) {
-        const dx = v.x / s, dz = v.z / s;
-        const tp = (pin.x - b.x) * dx + (pin.z - b.z) * dz;
-        let tx, tz;
-        if (tp > -0.5) { const tt = Math.max(tp, 0); tx = b.x + dx * tt; tz = b.z + dz * tt; }
-        else { tx = pin.x; tz = pin.z; }
-        const ox = tx - pin.hx, oz = tz - pin.hz, od = Math.hypot(ox, oz);
-        if (od > REACH) { tx = pin.hx + ox / od * REACH; tz = pin.hz + oz / od * REACH; }
-        this.moveToward(pin, tx, tz, sp, h, k);
-      } else {
-        pin.vx *= 1 - k; pin.vz *= 1 - k;
-        pin.x += pin.vx * h; pin.z += pin.vz * h;
-      }
-    }
-    // separação simples entre pinos
-    for (const a of this.pins) {
-      if (a.t !== def || a.gk) continue;
-      for (const c of this.pins) {
-        if (c === a) continue;
-        const dx = a.x - c.x, dz = a.z - c.z, d = Math.hypot(dx, dz), md = a.r + c.r + 0.05;
-        if (d < md && d > 1e-4) { a.x = c.x + dx / d * md; a.z = c.z + dz / d * md; }
-      }
-    }
-  }
-
-  moveToward(pin, tx, tz, sp, h, k) {
-    const dx = tx - pin.x, dz = tz - pin.z, d = Math.hypot(dx, dz);
-    let dvx = 0, dvz = 0;
-    if (d > 0.02) { const m = Math.min(sp, d * 6) / d; dvx = dx * m; dvz = dz * m; }
-    pin.vx += (dvx - pin.vx) * k; pin.vz += (dvz - pin.vz) * k;
-    pin.x += pin.vx * h; pin.z += pin.vz * h;
-  }
+  stepPhysics(h, detect) { return worldStep(this, h, detect); }
 
   // ---------------- IA da CPU ----------------
-  // Simula um chute sem colisões e mede quão "obstruído" ele está.
-  simPath(team, bp, yaw, power) {
-    const d = team === 0 ? 1 : -1;
-    const p = { x: bp.x, y: BALL_R + 0.001, z: bp.z };
-    const v = kickVelocity(power, yaw);
-    const defLv = this.o.levels[1 - team];
-    const dsp = pinSpeed(defLv.team), dreact = pinReact(defLv.team);
-    const pen = new Float32Array(this.pins.length);
-    const dt = 1 / 60;
-    let t = 0, res = { goal: false, out: false };
-    for (let i = 0; i < 600; i++) {
-      const px = p.x;
-      integrateFree(p, v, dt); t += dt;
-      if (d * px < HALF_L && d * p.x >= HALF_L) {
-        if (Math.abs(p.z) < GW / 2 - BALL_R - 0.05 && p.y < GH - BALL_R - 0.05) { res.goal = true; res.crossZ = p.z; res.crossY = p.y; res.crossT = t; }
-        else res.out = true;
-        break;
-      }
-      if (Math.abs(p.z) > HALF_W - 1 || -d * p.x > HALF_L - 0.5) { res.out = true; break; }
-      if (i % 2 === 0) {
-        for (let j = 0; j < this.pins.length; j++) {
-          const pin = this.pins[j];
-          if (pin.gk) continue;
-          if (p.y - BALL_R > pin.h) continue;
-          const hd = Math.hypot(p.x - pin.x, p.z - pin.z);
-          const clear = pin.r + BALL_R;
-          let val = 0;
-          if (pin.t === team) { if (hd < clear + 0.1) val = 3; }
-          else {
-            const reach = Math.min(REACH, dsp * Math.max(0, t - dreact) * 0.6) + 0.25;
-            if (hd < clear + reach) val = hd < clear + 0.1 ? 3 : (clear + reach - hd) / reach * 1.2;
-          }
-          if (val > pen[j]) pen[j] = val;
-        }
-      }
-      if (v.x === 0 && v.z === 0 && p.y <= BALL_R + 1e-3) break;
-    }
-    let pens = 0; for (let j = 0; j < pen.length; j++) pens += pen[j];
-    res.pen = pens; res.end = { x: p.x, z: p.z }; res.t = t;
-    return res;
+  startPlanning() {
+    this.plan = null;
+    this.planGen = planner(this, this.possession, this.touches + 1 >= this.maxTouches);
   }
 
-  cpuPlan() {
-    const team = this.possession;
-    const d = team === 0 ? 1 : -1;
-    const gx = d * HALF_L;
-    const bp = this.ball.p;
-    const lv = this.o.levels[team].team;
-    const keeper = this.pins.find(p => p.gk && p.t !== team);
-    const gkLv = this.o.levels[1 - team].gk;
-    const gksp = gkSpeed(gkLv), gkr = gkReact(gkLv);
-    const distGoal = Math.hypot(gx - bp.x, bp.z);
-    const lastTouch = this.touches === 1;
+  // processa o planejador por no máximo `budget` ms
+  stepPlanning(budget) {
+    if (!this.planGen) return;
+    const t0 = performance.now();
+    while (performance.now() - t0 < budget) {
+      const r = this.planGen.next();
+      if (r.done) { this.plan = r.value; this.planGen = null; this.planT = this.stateT; this.cpuStartYaw = this.yaw; return; }
+    }
+  }
 
-    let bestShot = null;
-    if (distGoal < 52 && d * (gx - bp.x) > 2) {
-      for (let zt = -GW / 2 + 0.6; zt <= GW / 2 - 0.6 + 1e-6; zt += 0.45) {
-        const yaw = Math.atan2(zt - bp.z, gx - bp.x);
-        for (let pw = 0.05; pw <= 1.0001; pw += 0.025) {
-          const r = this.simPath(team, bp, yaw, pw);
-          if (!r.goal) continue;
-          const kReach = gksp * Math.max(0, r.crossT - gkr) + keeper.r + BALL_R;
-          const gap = Math.abs(r.crossZ - keeper.z);
-          const kpen = gap < kReach ? (kReach - gap) / kReach * 3 : 0;
-          const score = 10 - r.pen * 3 - kpen * 2.5 - r.crossT * 0.8;
-          if (!bestShot || score > bestShot.score) bestShot = { yaw, power: pw, score, kind: 'shot' };
-        }
-      }
-    }
-    let bestAdv = null;
-    const baseYaw = Math.atan2(-bp.z * 0.6, gx - bp.x);
-    for (let a = -80; a <= 80; a += 8) {
-      const yaw = baseYaw + a * Math.PI / 180;
-      for (let pw = 0.05; pw <= 0.95; pw += 0.05) {
-        const r = this.simPath(team, bp, yaw, pw);
-        if (r.out) continue;
-        if (r.goal) continue; // já avaliado como chute
-        const endDist = Math.hypot(gx - r.end.x, r.end.z);
-        const ideal = 17;
-        let score = -Math.abs(endDist - ideal) * 0.5 - r.pen * 2.2 - Math.max(0, Math.abs(r.end.z) - 10) * 0.25;
-        if (endDist > distGoal) score -= 6; // não recuar
-        if (!lastTouch) score += 0; else score -= 3;
-        if (!bestAdv || score > bestAdv.score) bestAdv = { yaw, power: pw, score, kind: 'adv' };
-      }
-    }
-    let plan;
-    if (bestShot && (lastTouch ? bestShot.score > -12 : bestShot.score > 1.5 || (distGoal < 22 && bestShot.score > -3))) plan = bestShot;
-    else plan = bestAdv || bestShot || { yaw: Math.atan2(-bp.z, gx - bp.x), power: 0.5 };
-    // erro proporcional ao nível
-    const e = 1 - lv / 100;
-    plan = { ...plan };
-    plan.yaw += gauss() * (0.012 + e * 0.11);
-    plan.power = clamp(plan.power + gauss() * (0.01 + e * 0.09), 0.02, 1);
-    return plan;
+  // versão síncrona (usada em testes)
+  cpuPlan() {
+    const g = planner(this, this.possession, this.touches + 1 >= this.maxTouches);
+    let r; do { r = g.next(); } while (!r.done);
+    return r.value;
   }
 
   // ---------------- Loop ----------------
@@ -804,13 +862,19 @@ export class Match {
           if (this.autoYawOn) this.yaw += angDiff(this.yaw, this.autoYaw) * (1 - Math.exp(-6 * dt));
           this.showPower = this.power;
         } else {
-          const t = this.stateT;
-          const k = ease(Math.min(1, t / 0.9));
-          this.yaw = this.cpuStartYaw + angDiff(this.cpuStartYaw, this.plan.yaw) * k;
+          this.stepPlanning(14);
           this.powerT += dt;
           const ph = (this.powerT % POWER_PERIOD) / POWER_PERIOD;
-          this.showPower = t < 1.0 ? (ph < 0.5 ? ph * 2 : 2 - ph * 2) : this.plan.power;
-          if (t > 1.35) this.kick(1, this.plan.power, this.plan.yaw);
+          const osc = ph < 0.5 ? ph * 2 : 2 - ph * 2;
+          if (!this.plan) { this.showPower = osc; break; }
+          const t = this.stateT - this.planT;
+          const k = ease(Math.min(1, t / 0.8));
+          this.yaw = this.cpuStartYaw + angDiff(this.cpuStartYaw, this.plan.yaw) * k;
+          this.showPower = t < 0.9 ? osc : this.plan.power;
+          if (t > 1.15 && this.stateT > 1.3) {
+            const err = aimError(this.o.levels[1].team);
+            this.kick(1, clamp(this.plan.power + gauss() * err.power, 0.02, 1), this.plan.yaw + gauss() * err.yaw);
+          }
         }
         break;
       }
@@ -856,7 +920,7 @@ export class Match {
 
     // seta de mira
     const aimingUser = this.state === 'aim' && this.possession === 0;
-    this.arrow.visible = this.state === 'aim';
+    this.arrow.visible = this.state === 'aim' && (this.possession === 0 || !!this.plan);
     this.arrow.position.set(b.p.x, 0.03, b.p.z);
     this.arrow.rotation.y = -this.yaw;
     this.arrow.children[0].material.color.set(aimingUser ? 0xffffff : 0xff6060);
@@ -900,13 +964,14 @@ export class Match {
     const tl = Math.ceil(this.timeLeft);
     set('time', H.time, `${Math.floor(tl / 60)}:${String(tl % 60).padStart(2, '0')}`);
     let turn = '';
-    if (this.state === 'aim') turn = this.possession === 0 ? `SUA VEZ • TOQUE ${this.touches + 1}/2` : `ADVERSÁRIO • TOQUE ${this.touches + 1}/2`;
+    const tt = this.maxTouches === 1 ? 'TOQUE ÚNICO' : `TOQUE ${this.touches + 1}/2`;
+    if (this.state === 'aim') turn = this.possession === 0 ? `SUA VEZ • ${tt}` : (this.plan ? `ADVERSÁRIO • ${tt}` : `ADVERSÁRIO PENSANDO… • ${tt}`);
     else if (this.state === 'moving') turn = this.kicker === 0 ? 'SEU CHUTE' : 'CHUTE DO ADVERSÁRIO';
     if (this.timeUp && this.state !== 'ended') turn += ' • ÚLTIMO LANCE';
     set('turn', H.turn, turn);
     set('turnCls', H.turn, this.possession === 0 ? 'me' : 'cpu', 'className');
-    const dots = this.state === 'aim' || this.state === 'moving' ? (this.state === 'aim' ? 2 - this.touches : 2 - this.touches) : 0;
-    set('dots', H.dots, '●'.repeat(Math.max(0, dots)) + '○'.repeat(2 - Math.max(0, dots)));
+    const left = this.state === 'aim' || this.state === 'moving' ? Math.max(0, this.maxTouches - this.touches) : 0;
+    set('dots', H.dots, '●'.repeat(left) + '○'.repeat(Math.max(0, this.maxTouches - left)));
     const pw = Math.round(this.showPower * 100);
     if (last.pwv !== pw) { last.pwv = pw; H.power.style.height = pw + '%'; H.power.style.background = `hsl(${120 - pw * 1.2}, 85%, 50%)`; }
     const kickOn = this.canUserAim();
