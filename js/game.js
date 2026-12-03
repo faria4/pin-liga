@@ -352,27 +352,43 @@ function shotQuality(w, team) {
   return 0.65 * (open / N) * dist * ang;
 }
 
-// Valor (≈ "chance de gol x 100") do resultado de um chute para o time.
+// Quanto vale cada situação para quem vai chutar, em "100 x (chance de o próximo gol ser nosso -
+// chance de ser deles)". Os números foram medidos com o simulador de partidas (tools/), com bolas
+// paradas de toque único. Tabelas por faixa de campo: índice 0 = perto do próprio gol, último = perto do gol adversário.
+export const VALUES = {
+  posse: [65, 52, 36, 33, 16],         // posse do ADVERSÁRIO (2 toques) onde a bola parou, pela nossa posição de campo
+  lateral: [3, 3, 13, 37, 36],         // nosso lateral (toque único): só vale a pena no campo de ataque
+  escanteio: 22,                       // nosso escanteio (toque único, chute rente à linha em direção ao gol)
+  tiroDeMeta: -5,                      // nosso tiro de meta (toque único)
+  segundo: { q: 60, base: 0, u: 35 },  // ainda temos o 2º toque: chance de chute (q) + posição
+};
+// Interpola uma tabela cujos valores ficam no centro de faixas iguais de 0 a 1.
+function lerpTable(tab, u) {
+  const n = tab.length, f = clamp(u * n - 0.5, 0, n - 1), i = Math.min(n - 2, Math.floor(f));
+  return tab[i] + (tab[i + 1] - tab[i]) * (f - i);
+}
+
+// Valor do resultado de um chute para o time.
 function evalOutcome(res, team, lastTouch) {
   const { ev, w } = res;
   const d = team === 0 ? 1 : -1;
   const prog = x => clamp((d * x + HALF_L) / L, 0, 1);  // 0 = próprio gol, 1 = gol adversário
   if (ev.type === 'goal') return (ev.side > 0 ? 0 : 1) === team ? 100 : -100;
   if (ev.type === 'side' || ev.type === 'end') {
+    // bola parada: vale o que o time que vai cobrar costuma conseguir com um toque só
     const r = restartFor(w, ev), mine = r.team === team, u = prog(r.spot.x);
-    if (r.label === 'ESCANTEIO') return mine ? 26 : -30;
-    if (r.label === 'TIRO DE META') return mine ? 2 : -3;
-    return mine ? 3 + 15 * u * u : -(3 + 15 * (1 - u) * (1 - u)); // lateral
+    let v;
+    if (r.label === 'ESCANTEIO') v = VALUES.escanteio;
+    else if (r.label === 'TIRO DE META') v = VALUES.tiroDeMeta;
+    else v = lerpTable(VALUES.lateral, mine ? u : 1 - u);
+    return mine ? v : -v;
   }
   const p = w.ball.p, u = prog(p.x);
-  if (lastTouch) {
-    // a posse vai para o adversário onde a bola parou: quanto mais perto do nosso gol, pior
-    const c = 1 - 0.4 * Math.min(1, Math.abs(p.z) / HALF_W);
-    return -(3 + 24 * (1 - u) * (1 - u) * c);
-  }
+  // último toque: a posse vai para o adversário onde a bola parou
+  if (lastTouch) return -lerpTable(VALUES.posse, u);
   // ainda temos mais um toque: vale a chance de gol a partir dali
-  const q = shotQuality(w, team);
-  return 100 * q - 3 * (1 - q) + 5 * u;
+  const q = shotQuality(w, team), s = VALUES.segundo;
+  return s.q * q + s.base * (1 - q) + s.u * u;
 }
 
 // Planejador: testa centenas de chutes, depois confere os melhores com o erro de execução do time.
@@ -392,7 +408,15 @@ function* planner(src, team, lastTouch) {
   if (depth > 1.5 && Math.hypot(depth, bp.z) < 55) {
     for (let zt = -GW / 2 + 0.3; zt <= GW / 2 - 0.3 + 1e-6; zt += 0.35) {
       const yaw = Math.atan2(zt - bp.z, gx - bp.x);
-      for (let pw = 0.04; pw <= 1.0001; pw += 0.035) { test(yaw, pw); yield; }
+      for (let pw = 0.04; pw <= 1.0001; pw += 0.045) { test(yaw, pw); yield; }
+    }
+  }
+  // 1b) bola colada na linha de fundo (escanteio): chute rente à linha, em direção ao gol.
+  //     A bola corre pela linha e pode entrar direto ou desviar no goleiro.
+  if (depth <= 3 && Math.abs(bp.z) > GW / 2) {
+    const along = Math.atan2(-Math.sign(bp.z), 0);
+    for (let a = -2.6; a <= 2.6 + 1e-6; a += 0.2) {
+      for (let pw = 0.3; pw <= 1.0001; pw += 0.05) { test(along + a * Math.PI / 180, pw); yield; }
     }
   }
   // 2) jogadas: avançar, buscar espaço, tabelar no adversário para ganhar lateral/escanteio
@@ -401,14 +425,24 @@ function* planner(src, team, lastTouch) {
     const yaw = gy + a * Math.PI / 180;
     for (let pw = 0.06; pw <= 1.0001; pw += 0.08) { test(yaw, pw); yield; }
   }
-  // 3) robustez: os melhores candidatos são re-simulados com o erro de mira do time
-  cands.sort((a, b) => b.val - a.val);
-  const top = [];
-  for (const c of cands) {
-    if (top.length >= 10) break;
-    if (top.some(t => Math.abs(angDiff(t.yaw, c.yaw)) < 0.012 && Math.abs(t.power - c.power) < 0.035)) continue;
-    top.push(c);
+  const pickTop = (n) => {
+    cands.sort((a, b) => b.val - a.val);
+    const top = [];
+    for (const c of cands) {
+      if (top.length >= n) break;
+      if (top.some(t => Math.abs(angDiff(t.yaw, c.yaw)) < 0.012 && Math.abs(t.power - c.power) < 0.035)) continue;
+      top.push(c);
+    }
+    return top;
+  };
+  // 2b) refinamento: ajuste fino de mira e força em volta das melhores ideias
+  for (const c of pickTop(4)) {
+    for (const da of [-1.6, -0.8, -0.35, 0.35, 0.8, 1.6]) {
+      for (const dp of [-0.04, 0, 0.04]) { test(c.yaw + da * Math.PI / 180, clamp(c.power + dp, 0.02, 1)); yield; }
+    }
   }
+  // 3) robustez: os melhores candidatos são re-simulados com o erro de mira do time
+  const top = pickTop(10);
   const ys = Math.max(err.yaw, 0.012), ps = Math.max(err.power, 0.015);
   let best = top[0] || { yaw: gy, power: 0.4, val: 0 };
   let bestScore = -Infinity;
@@ -425,6 +459,9 @@ function* planner(src, team, lastTouch) {
   }
   return { yaw: best.yaw, power: best.power, kind: best.kind, score: bestScore };
 }
+
+// Acesso ao motor sem gráficos, usado pelo simulador de partidas em tools/sim.mjs.
+export const engine = { L, W, HALF_L, HALF_W, GW, BALL_R, ZSCALE, PHYS_DT, worldStep, restartFor, planner, cloneWorld, simulateKick, evalOutcome, shotQuality, VALUES, aimError, kickVelocity, gauss, clamp };
 
 let sharedRenderer = null;
 function getRenderer(canvas) {
@@ -797,7 +834,8 @@ export class Match {
   afterOut() {
     if (this.maybeEnd()) return;
     const { team, spot } = this.outInfo;
-    this.possession = team; this.touches = 0; this.maxTouches = 2; this.autoYawOn = true;
+    // bola parada (lateral, escanteio, tiro de meta): toque único, como na saída de bola
+    this.possession = team; this.touches = 0; this.maxTouches = 1; this.autoYawOn = true;
     this.startTransition(spot, 1.1, () => this.startAim());
   }
 

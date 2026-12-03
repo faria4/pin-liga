@@ -8,7 +8,7 @@ Jogo de futebol de pinos em 3D para celular (na horizontal), feito com HTML + Ja
 
 - **Arraste em qualquer lugar da tela** para girar a câmera 360° ao redor da bola. A bola sai na direção para onde a câmera aponta.
 - A **barra de força** sobe e desce rápido. Toque em **CHUTAR** (ou aperte espaço) no momento certo. Quanto mais força, mais longe e mais alto a bola vai.
-- Cada time tem **2 toques** por posse. A saída de bola (início do jogo e depois de cada gol) tem **1 toque**. O próximo chute só é liberado quando a bola para.
+- Cada time tem **2 toques** por posse. Todas as bolas paradas têm **1 toque só**: saída de bola (início do jogo e depois de cada gol), lateral, escanteio e tiro de meta. O próximo chute só é liberado quando a bola para.
 - Só os pinos do time que está defendendo se mexem, tentando bloquear a trajetória da bola. O goleiro anda de um lado para o outro.
 - **Lateral, escanteio e tiro de meta** seguem o último toque. O gol só vale quando a bola cruza a linha por completo.
 - Cada partida tem 1min30s. O relógio só corre com a bola em movimento.
@@ -41,3 +41,12 @@ python -m http.server 8000
 ```
 
 Depois abra `http://localhost:8000`.
+
+## Simulador de partidas (para ajustar a IA)
+
+A pasta `tools/` roda partidas CPU x CPU no Node, sem gráficos, com a mesma física, regras e IA do jogo. Os valores das bolas paradas usados pela IA (`VALUES` em `js/game.js`) foram medidos com ele.
+
+```
+node tools/batch.mjs 100 0 0 --out partidas.json   # 100 partidas, níveis sorteados entre 45 e 95
+node tools/values.mjs partidas.json                # quanto vale cada situação (lateral, escanteio, tiro de meta...)
+```
