@@ -19,7 +19,9 @@ const ZSCALE = HALF_W * 0.8;
 // (TUNE fica exportado para o simulador em tools/ testar variações)
 export const TUNE = {
   pinSp: [1.6, 5.4], gkSp: [1.4, 3.6], pinRe: [0.5, 0.3], gkRe: [0.55, 0.3],
-  aimYaw: [0.002, 0.03], aimPow: [0.004, 0.03],
+  aimYaw: [0.0012, 0.012], aimPow: [0.003, 0.012],
+  riskK: 0.9,                       // quanto o erro cresce com a força do chute
+  plan: { zStep: 0.25, pStep: 0.035, aStep: 4, pwStep: 0.06, refine: 6, top: 12, K: 8, floorYaw: 0.004, floorPow: 0.008, wMean: 1.0, fineDt: PHYS_DT },
 };
 const pinSpeed = lv => TUNE.pinSp[0] + TUNE.pinSp[1] * lv / 100;
 const gkSpeed = lv => TUNE.gkSp[0] + TUNE.gkSp[1] * lv / 100;
@@ -306,7 +308,11 @@ function restartFor(w, ev) {
 
 // ---------------- IA ----------------
 // Erro de execução (mira/força) em função do nível do time.
-export const aimError = lv => { const e = 1 - lv / 100; return { yaw: TUNE.aimYaw[0] + e * TUNE.aimYaw[1], power: TUNE.aimPow[0] + e * TUNE.aimPow[1] }; };
+// O erro cresce com a força: chute forte/arriscado erra mais que um toque curto.
+export const aimError = (lv, power = 0.5) => {
+  const e = 1 - lv / 100, r = 1 + TUNE.riskK * (power - 0.5);
+  return { yaw: (TUNE.aimYaw[0] + e * TUNE.aimYaw[1]) * r, power: (TUNE.aimPow[0] + e * TUNE.aimPow[1]) * r };
+};
 
 function cloneWorld(src) {
   return {
@@ -318,13 +324,13 @@ function cloneWorld(src) {
 
 // Simula um chute inteiro (com defesa, colisões e regras) e devolve o resultado.
 const SIM_DT = 1 / 75;
-function simulateKick(base, team, yaw, power) {
+function simulateKick(base, team, yaw, power, dt = SIM_DT) {
   const w = cloneWorld(base);
   w.kicker = team; w.lastTouch = team;
   const v = kickVelocity(power, yaw);
   w.ball.v.x = v.x; w.ball.v.y = v.y; w.ball.v.z = v.z; w.ball.p.y = BALL_R + 0.001;
-  for (let i = 0; i < 9 / SIM_DT; i++) {
-    const ev = worldStep(w, SIM_DT, true);
+  for (let i = 0; i < 9 / dt; i++) {
+    const ev = worldStep(w, dt, true);
     if (ev) return { ev, w };
     const bv = w.ball.v;
     if (bv.x * bv.x + bv.y * bv.y + bv.z * bv.z < 0.0025 && w.ball.p.y <= BALL_R + 0.002) break;
@@ -415,7 +421,8 @@ function* planner(src, team, lastTouch, errOverride) {
   const base = cloneWorld(src);
   const bp = base.ball.p;
   const d = team === 0 ? 1 : -1, gx = d * HALF_L;
-  const err = errOverride || aimError(src.levels[team].team);
+  const P = TUNE.plan;
+  const errAt = pw => errOverride || aimError(src.levels[team].team, pw);
   const gv = mood(src, team);
   const cands = [];
   const test = (yaw, power) => {
@@ -425,9 +432,9 @@ function* planner(src, team, lastTouch, errOverride) {
   // 1) chutes ao gol: varre a boca do gol (cantos incluídos) com várias forças
   const depth = d * (gx - bp.x);
   if (depth > 1.5 && Math.hypot(depth, bp.z) < 55) {
-    for (let zt = -GW / 2 + 0.3; zt <= GW / 2 - 0.3 + 1e-6; zt += 0.35) {
+    for (let zt = -GW / 2 + 0.3; zt <= GW / 2 - 0.3 + 1e-6; zt += P.zStep) {
       const yaw = Math.atan2(zt - bp.z, gx - bp.x);
-      for (let pw = 0.04; pw <= 1.0001; pw += 0.045) { test(yaw, pw); yield; }
+      for (let pw = 0.04; pw <= 1.0001; pw += P.pStep) { test(yaw, pw); yield; }
     }
   }
   // 1b) bola colada na linha de fundo (escanteio): chute rente à linha, em direção ao gol.
@@ -440,9 +447,9 @@ function* planner(src, team, lastTouch, errOverride) {
   }
   // 2) jogadas: avançar, buscar espaço, tabelar no adversário para ganhar lateral/escanteio
   const gy = Math.atan2(-bp.z * 0.5, gx - bp.x);
-  for (let a = -120; a <= 120; a += 5) {
+  for (let a = -120; a <= 120; a += P.aStep) {
     const yaw = gy + a * Math.PI / 180;
-    for (let pw = 0.06; pw <= 1.0001; pw += 0.08) { test(yaw, pw); yield; }
+    for (let pw = 0.06; pw <= 1.0001; pw += P.pwStep) { test(yaw, pw); yield; }
   }
   const pickTop = (n) => {
     cands.sort((a, b) => b.val - a.val);
@@ -455,25 +462,26 @@ function* planner(src, team, lastTouch, errOverride) {
     return top;
   };
   // 2b) refinamento: ajuste fino de mira e força em volta das melhores ideias
-  for (const c of pickTop(4)) {
-    for (const da of [-1.6, -0.8, -0.35, 0.35, 0.8, 1.6]) {
-      for (const dp of [-0.04, 0, 0.04]) { test(c.yaw + da * Math.PI / 180, clamp(c.power + dp, 0.02, 1)); yield; }
+  for (const c of pickTop(P.refine)) {
+    for (const da of [-1.6, -0.9, -0.45, -0.2, 0.2, 0.45, 0.9, 1.6]) {
+      for (const dp of [-0.03, 0, 0.03]) { test(c.yaw + da * Math.PI / 180, clamp(c.power + dp, 0.02, 1)); yield; }
     }
   }
   // 3) robustez: os melhores candidatos são re-simulados com o erro de mira do time
-  const top = pickTop(10);
-  const ys = Math.max(err.yaw, 0.012), ps = Math.max(err.power, 0.015);
+  // (o erro usado aqui tem um piso: prefere jogadas com margem, que não dependem de acertar no milímetro)
+  const top = pickTop(P.top);
   let best = top[0] || { yaw: gy, power: 0.4, val: 0 };
   let bestScore = -Infinity;
   for (const c of top) {
     let sum = 0;
-    const K = 6;
+    const K = P.K, e = errAt(c.power), ys = Math.max(e.yaw, P.floorYaw), ps = Math.max(e.power, P.floorPow);
     for (let k = 0; k < K; k++) {
-      const r = simulateKick(base, team, c.yaw + gauss() * ys, clamp(c.power + gauss() * ps, 0.02, 1));
+      // conferência com a física exata do jogo (a busca usa um passo maior, mais rápido e menos preciso)
+      const r = simulateKick(base, team, c.yaw + gauss() * ys, clamp(c.power + gauss() * ps, 0.02, 1), P.fineDt);
       sum += evalOutcome(r, team, lastTouch, gv);
       yield;
     }
-    const score = 0.25 * c.val + 0.75 * (sum / K);
+    const score = (1 - P.wMean) * c.val + P.wMean * (sum / K);
     if (score > bestScore) { bestScore = score; best = c; }
   }
   return { yaw: best.yaw, power: best.power, kind: best.kind, score: bestScore };
@@ -1061,7 +1069,7 @@ export class Match {
           this.yaw = this.cpuStartYaw + angDiff(this.cpuStartYaw, this.plan.yaw) * k;
           this.showPower = t < 0.9 ? osc : this.plan.power;
           if (t > 1.15 && this.stateT > 1.3) {
-            const err = aimError(this.o.levels[1].team);
+            const err = aimError(this.o.levels[1].team, this.plan.power);
             this.kick(1, clamp(this.plan.power + gauss() * err.power, 0.02, 1), this.plan.yaw + gauss() * err.yaw);
           }
         }

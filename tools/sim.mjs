@@ -15,6 +15,9 @@ const forms = Object.keys(FORMATIONS);
 // --contra=arquivo.js: o time 0 joga com a IA de outra versão do game.js (para comparar estratégias)
 const vsArg = args.find(a => a.startsWith('--contra='));
 const planners = [planner, planner];
+// --tune=arquivo.json: muda parâmetros do motor (engine.TUNE) antes de jogar
+const tuneArg = args.find(a => a.startsWith('--tune='));
+if (tuneArg) { const { readFileSync } = await import('node:fs'); const t = JSON.parse(readFileSync(tuneArg.slice(7), 'utf8')); for (const k in t) engine.TUNE[k] = typeof t[k] === 'object' && !Array.isArray(t[k]) ? { ...engine.TUNE[k], ...t[k] } : t[k]; }
 if (vsArg) planners[0] = (await import(vsArg.slice(9))).engine.planner;
 
 function makePins(formations) {
@@ -69,7 +72,7 @@ export function playMatch(levels, formations, duration = 90, opts = {}) {
     const q = shotQuality(m, team);
     m.timeLeft = timeLeft;
     const pl = plan(m, errs[team] || undefined);
-    const err = errs[team] || aimError(levels[team].team);
+    const err = errs[team] || aimError(levels[team].team, pl.power);
     const power = clamp(pl.power + gauss() * err.power, 0.02, 1), yaw = pl.yaw + gauss() * err.yaw;
     const v = kickVelocity(power, yaw);
     Object.assign(m.ball.v, v); m.ball.p.y = BALL_R + 0.001;
