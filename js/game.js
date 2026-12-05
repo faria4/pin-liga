@@ -18,7 +18,7 @@ const ZSCALE = HALF_W * 0.8;
 // Velocidade e tempo de reação dos pinos/goleiro em função do nível (0..100)
 // (TUNE fica exportado para o simulador em tools/ testar variações)
 export const TUNE = {
-  pinSp: [2.2, 6.0], gkSp: [2.3, 4.7], pinRe: [0.35, 0.25], gkRe: [0.4, 0.25],
+  pinSp: [1.6, 5.4], gkSp: [1.4, 3.6], pinRe: [0.5, 0.3], gkRe: [0.55, 0.3],
   aimYaw: [0.002, 0.03], aimPow: [0.004, 0.03],
 };
 const pinSpeed = lv => TUNE.pinSp[0] + TUNE.pinSp[1] * lv / 100;
