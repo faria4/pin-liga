@@ -187,3 +187,11 @@ button.danger { background: var(--danger); color: #fff; }
 .next-sub b.good, .next-sub b.bad { font-size: 14px; }
 sup { font-size: 9px; color: var(--accent); margin-left: 1px; }
 #hAgg { position: absolute; top: 88px; left: 50%; transform: translateX(-50%); font-size: 12px; font-weight: 700; color: #fff; text-shadow: 0 1px 4px #000; white-space: nowrap; }
+
+/* ajuste fino da mira */
+#aimBtns { position: absolute; right: calc(18px + var(--safe-r)); bottom: 136px; width: 104px; display: flex; justify-content: space-between; opacity: 0; transition: opacity .2s; pointer-events: none; }
+#aimBtns.aiming { opacity: 1; }
+#aimBtns.aiming .aim-btn { pointer-events: auto; }
+.aim-btn { width: 48px; height: 48px; padding: 0; border-radius: 50%; font-size: 18px; background: rgba(0,0,0,.55); color: #fff; border: 2px solid rgba(255,255,255,.6); touch-action: none; user-select: none; -webkit-user-select: none; }
+.aim-btn:active { background: rgba(255,210,63,.8); color: #111; }
+@media (max-height:430px) { #aimBtns { bottom: 116px; width: 88px; } .aim-btn { width: 42px; height: 42px; } }

@@ -639,6 +639,96 @@ export class Match {
     m.rotation.x = -Math.PI / 2;
     const g = new THREE.Group(); g.add(m); m.position.x = 0.6; g.visible = false;
     this.scene.add(g); this.arrow = g;
+    this.buildAimGuide();
+  }
+
+  // Guia de mira do usuário: linha no chão até o fim do campo + trajetória prevista da bola
+  // com a força atual (pontos), marca de onde ela quica e marca de onde ela para/bate.
+  buildAimGuide() {
+    const g = new THREE.Group(); g.visible = false;
+    // linha reta no chão (direção)
+    const lineMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, depthWrite: false });
+    const line = new THREE.Mesh(new THREE.PlaneGeometry(1, 0.07), lineMat);
+    line.rotation.x = -Math.PI / 2; line.position.y = 0.02;
+    const lineG = new THREE.Group(); lineG.add(line);
+    // pontos da trajetória
+    const N = 90;
+    const dotMat = new THREE.MeshBasicMaterial({ color: 0xffe14d, transparent: true, opacity: 0.95, depthWrite: false });
+    const dots = new THREE.InstancedMesh(new THREE.SphereGeometry(0.1, 8, 6), dotMat, N);
+    dots.count = 0; dots.frustumCulled = false;
+    // sombras dos pontos no chão (ajudam a ver a altura)
+    const shMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.28, depthWrite: false });
+    const shGeo = new THREE.CircleGeometry(0.07, 10); shGeo.rotateX(-Math.PI / 2);
+    const shadows = new THREE.InstancedMesh(shGeo, shMat, N);
+    shadows.count = 0; shadows.frustumCulled = false;
+    // anéis: primeiro quique e ponto final
+    const ringGeo = new THREE.RingGeometry(0.42, 0.6, 28); ringGeo.rotateX(-Math.PI / 2);
+    const land = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0xffe14d, transparent: true, opacity: 0.9, depthWrite: false }));
+    const end = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthWrite: false }));
+    end.add(new THREE.Mesh(new THREE.CircleGeometry(0.16, 16).rotateX(-Math.PI / 2), end.material));
+    g.add(lineG, dots, shadows, land, end);
+    this.scene.add(g);
+    this.guide = { g, lineG, line, lineMat, dots, shadows, land, end, N, m4: new THREE.Matrix4() };
+  }
+
+  // Simula o chute (sem os pinos se mexerem) e posiciona a guia.
+  updateAimGuide() {
+    const G = this.guide;
+    const show = this.state === 'aim' && this.possession === 0;
+    G.g.visible = show;
+    if (!show) return;
+    const b = this.ball.p, yaw = this.yaw, cx = Math.cos(yaw), cz = Math.sin(yaw);
+    // linha no chão: até sair do campo
+    let tMax = 200;
+    if (cx > 1e-6) tMax = Math.min(tMax, (HALF_L - b.x) / cx); else if (cx < -1e-6) tMax = Math.min(tMax, (-HALF_L - b.x) / cx);
+    if (cz > 1e-6) tMax = Math.min(tMax, (HALF_W - b.z) / cz); else if (cz < -1e-6) tMax = Math.min(tMax, (-HALF_W - b.z) / cz);
+    tMax = Math.max(0.1, tMax);
+    const ex = b.x + cx * tMax, ez = b.z + cz * tMax;
+    const onTarget = ex >= HALF_L - 1e-3 && Math.abs(ez) < GW / 2 - BALL_R;
+    G.line.scale.x = tMax; G.line.position.x = tMax / 2;
+    G.lineG.position.set(b.x, 0, b.z); G.lineG.rotation.y = -yaw;
+    G.lineMat.color.set(onTarget ? 0x4dff88 : 0xffffff);
+    G.lineMat.opacity = onTarget ? 0.6 : 0.35;
+
+    // trajetória com a força atual
+    const v0 = kickVelocity(this.power, yaw);
+    const p = { x: b.x, y: BALL_R + 0.001, z: b.z }, v = { x: v0.x, y: v0.y, z: v0.z };
+    const h = PHYS_DT, step = 0.85;
+    let n = 0, acc = step, landed = false, endKind = 'stop', lx = 0, lz = 0;
+    let px = p.x, pz = p.z;
+    for (let i = 0; i < 240 * 6 && n < G.N; i++) {
+      const wasAir = p.y > BALL_R + 1e-3;
+      integrateFree(p, v, h);
+      if (!landed && wasAir && p.y <= BALL_R + 1e-3) { landed = true; lx = p.x; lz = p.z; }
+      acc += Math.hypot(p.x - px, p.z - pz); px = p.x; pz = p.z;
+      // pino no caminho (posição atual dos pinos)
+      let hit = false;
+      for (const q of this.pins) {
+        const dx = p.x - q.x, dz = p.z - q.z, rr = q.r + BALL_R;
+        if (dx * dx + dz * dz < rr * rr && p.y - BALL_R < q.h) { hit = true; break; }
+      }
+      if (hit) { endKind = 'pin'; break; }
+      if (Math.abs(p.x) > HALF_L) {
+        const inMouth = Math.abs(p.z) < GW / 2 - BALL_R && p.y < GH - BALL_R;
+        endKind = inMouth ? (p.x > 0 ? 'goal' : 'own') : 'out';
+        break;
+      }
+      if (Math.abs(p.z) > HALF_W) { endKind = 'out'; break; }
+      if (acc >= step) {
+        acc = 0;
+        G.m4.makeTranslation(p.x, p.y, p.z); G.dots.setMatrixAt(n, G.m4);
+        G.m4.makeTranslation(p.x, 0.015, p.z); G.shadows.setMatrixAt(n, G.m4);
+        n++;
+      }
+      if (v.x === 0 && v.z === 0 && p.y <= BALL_R + 1e-3) break;
+    }
+    G.dots.count = n; G.shadows.count = n;
+    G.dots.instanceMatrix.needsUpdate = true; G.shadows.instanceMatrix.needsUpdate = true;
+    G.land.visible = landed && endKind !== 'goal';
+    G.land.position.set(lx, 0.025, lz);
+    G.end.position.set(clamp(p.x, -HALF_L - 1, HALF_L + 1), endKind === 'goal' || endKind === 'own' ? p.y : 0.03, clamp(p.z, -HALF_W, HALF_W));
+    G.end.material.color.set(endKind === 'goal' ? 0x4dff88 : endKind === 'pin' ? 0xff9a3c : endKind === 'stop' ? 0xffffff : 0xff4d4d);
+    if (endKind === 'goal' || endKind === 'own') G.end.rotation.set(0, 0, Math.PI / 2); else G.end.rotation.set(0, 0, 0);
   }
 
   // ---------------- Entrada ----------------
@@ -653,15 +743,27 @@ export class Match {
     this._move = e => {
       if (!drag || drag.id !== e.pointerId) return;
       const dx = e.clientX - drag.x; drag.x = e.clientX;
-      if (this.canUserAim()) { this.yaw += dx * 0.0065; this.autoYawOn = false; }
+      // arrasto lento = ajuste fino; arrasto rápido = giro grande
+      const sens = 0.0016 + 0.0052 * clamp(Math.abs(dx) / 28, 0, 1);
+      if (this.canUserAim()) { this.yaw += dx * sens; this.autoYawOn = false; }
     };
     this._up = e => { if (drag && drag.id === e.pointerId) drag = null; };
     this._kick = e => { e.preventDefault(); e.stopPropagation(); unlockAudio(); this.userKick(); };
     this._key = e => {
       if (e.code === 'Space') { e.preventDefault(); this.userKick(); }
-      if (e.code === 'ArrowLeft' && this.canUserAim()) { this.yaw -= 0.05; this.autoYawOn = false; }
-      if (e.code === 'ArrowRight' && this.canUserAim()) { this.yaw += 0.05; this.autoYawOn = false; }
+      if (e.code === 'ArrowLeft' && this.canUserAim()) { this.yaw -= e.shiftKey ? 0.05 : 0.008; this.autoYawOn = false; }
+      if (e.code === 'ArrowRight' && this.canUserAim()) { this.yaw += e.shiftKey ? 0.05 : 0.008; this.autoYawOn = false; }
     };
+    // botões ◀ ▶: toque = 0,25°, segurando gira devagar
+    this.hud.aimL = document.getElementById('aimL'); this.hud.aimR = document.getElementById('aimR');
+    this.nudge = 0;
+    this._nudgeL = e => { e.preventDefault(); e.stopPropagation(); this.startNudge(-1); };
+    this._nudgeR = e => { e.preventDefault(); e.stopPropagation(); this.startNudge(1); };
+    this._nudgeEnd = () => { this.nudge = 0; };
+    for (const [el, fn] of [[this.hud.aimL, this._nudgeL], [this.hud.aimR, this._nudgeR]]) {
+      el.addEventListener('pointerdown', fn);
+      el.addEventListener('pointerup', this._nudgeEnd); el.addEventListener('pointerleave', this._nudgeEnd); el.addEventListener('pointercancel', this._nudgeEnd);
+    }
     this._resize = () => this.onResize();
     this.canvas.addEventListener('pointerdown', this._down);
     window.addEventListener('pointermove', this._move);
@@ -681,6 +783,13 @@ export class Match {
     this.cam.updateProjectionMatrix();
   }
 
+  startNudge(dir) {
+    unlockAudio();
+    if (!this.canUserAim()) return;
+    this.yaw += dir * 0.0045; this.autoYawOn = false;
+    this.nudge = dir; this.nudgeT = 0;
+  }
+
   canUserAim() { return this.state === 'aim' && this.possession === 0 && !this.paused; }
 
   setPaused(p) { this.paused = p; }
@@ -692,6 +801,10 @@ export class Match {
     window.removeEventListener('pointerup', this._up);
     window.removeEventListener('pointercancel', this._up);
     this.hud.kick.removeEventListener('pointerdown', this._kick);
+    for (const [el, fn] of [[this.hud.aimL, this._nudgeL], [this.hud.aimR, this._nudgeR]]) {
+      el.removeEventListener('pointerdown', fn);
+      el.removeEventListener('pointerup', this._nudgeEnd); el.removeEventListener('pointerleave', this._nudgeEnd); el.removeEventListener('pointercancel', this._nudgeEnd);
+    }
     window.removeEventListener('keydown', this._key);
     window.removeEventListener('resize', this._resize);
     this.scene.traverse(obj => {
@@ -778,8 +891,7 @@ export class Match {
 
   userKick() {
     if (!this.canUserAim() || this.stateT < 0.15) return;
-    const err = aimError(this.o.levels[0].team);
-    this.kick(0, this.power, this.yaw + gauss() * err.yaw * 0.6);
+    this.kick(0, this.power, this.yaw);
   }
 
   kick(team, power, yaw) {
@@ -917,6 +1029,7 @@ export class Match {
           const ph = (this.powerT % POWER_PERIOD) / POWER_PERIOD;
           this.power = ph < 0.5 ? ph * 2 : 2 - ph * 2;
           if (this.autoYawOn) this.yaw += angDiff(this.yaw, this.autoYaw) * (1 - Math.exp(-6 * dt));
+          if (this.nudge) { this.nudgeT += dt; if (this.nudgeT > 0.3) this.yaw += this.nudge * dt * Math.min(0.5, 0.09 + (this.nudgeT - 0.3) * 0.35); }
           this.showPower = this.power;
         } else {
           this.stepPlanning(14);
@@ -977,7 +1090,8 @@ export class Match {
 
     // seta de mira
     const aimingUser = this.state === 'aim' && this.possession === 0;
-    this.arrow.visible = this.state === 'aim' && (this.possession === 0 || !!this.plan);
+    this.arrow.visible = this.state === 'aim' && this.possession === 1 && !!this.plan;
+    this.updateAimGuide();
     this.arrow.position.set(b.p.x, 0.03, b.p.z);
     this.arrow.rotation.y = -this.yaw;
     this.arrow.children[0].material.color.set(aimingUser ? 0xffffff : 0xff6060);
@@ -985,11 +1099,11 @@ export class Match {
     // câmera atrás da bola, alinhada com a direção do chute
     const fx = Math.cos(this.yaw), fz = Math.sin(this.yaw);
     const moving = this.state === 'moving' || this.state === 'goal' || this.state === 'out';
-    const dist = moving ? 6.8 : 5.0, hcam = moving ? 2.3 : 1.55;
+    const dist = moving ? 6.8 : 5.4, hcam = moving ? 2.3 : 1.9;
     const tgt = new THREE.Vector3(b.p.x - fx * dist, hcam + (moving ? hgt * 0.5 : 0), b.p.z - fz * dist);
     const look = moving
       ? new THREE.Vector3(b.p.x + fx * 3, 0.6 + hgt * 0.7, b.p.z + fz * 3)
-      : new THREE.Vector3(b.p.x + fx * 12, 0.95, b.p.z + fz * 12);
+      : new THREE.Vector3(b.p.x + fx * 14, 0.8, b.p.z + fz * 14);
     const kc = 1 - Math.exp(-(moving ? 5 : 10) * dt);
     this.camPos.lerp(tgt, kc); this.camLook.lerp(look, kc);
     this.cam.position.copy(this.camPos);
@@ -1034,6 +1148,7 @@ export class Match {
     if (last.pwv !== pw) { last.pwv = pw; H.power.style.height = pw + '%'; H.power.style.background = `hsl(${120 - pw * 1.2}, 85%, 50%)`; }
     const kickOn = this.canUserAim();
     set('kickOn', H.kick, kickOn ? 'on' : '', 'className');
+    set('aimOn', H.aimL.parentNode, kickOn ? 'aiming' : '', 'className');
     this.drawRadar();
   }
 

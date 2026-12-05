@@ -7,6 +7,7 @@ Jogo de futebol de pinos em 3D para celular (na horizontal), feito com HTML + Ja
 ## Como jogar
 
 - **Arraste em qualquer lugar da tela** para girar a câmera 360° ao redor da bola. A bola sai na direção para onde a câmera aponta.
+- **Mira:** a linha no chão mostra a direção (fica verde quando aponta para o gol) e os pontos amarelos mostram a trajetória com a força atual: o anel amarelo é onde a bola quica e o anel final é onde ela para (verde = gol, laranja = bate num pino, vermelho = sai). Arraste devagar para ajuste fino ou use os botões ◀ ▶.
 - A **barra de força** sobe e desce rápido. Toque em **CHUTAR** (ou aperte espaço) no momento certo. Quanto mais força, mais longe e mais alto a bola vai.
 - Cada time tem **2 toques** por posse. Todas as bolas paradas têm **1 toque só**: saída de bola (início do jogo e depois de cada gol), lateral, escanteio e tiro de meta. O próximo chute só é liberado quando a bola para.
 - Só os pinos do time que está defendendo se mexem, tentando bloquear a trajetória da bola. O goleiro anda de um lado para o outro.
