@@ -16,10 +16,15 @@ const PHYS_DT = 1 / 240;
 const POWER_PERIOD = 1.1;               // segundos para a barra subir e descer
 const ZSCALE = HALF_W * 0.8;
 // Velocidade e tempo de reação dos pinos/goleiro em função do nível (0..100)
-const pinSpeed = lv => 1.6 + 5.4 * lv / 100;
-const gkSpeed = lv => 1.4 + 3.6 * lv / 100;
-const pinReact = lv => 0.5 - 0.3 * lv / 100;
-const gkReact = lv => 0.55 - 0.3 * lv / 100;
+// (TUNE fica exportado para o simulador em tools/ testar variações)
+export const TUNE = {
+  pinSp: [2.2, 6.0], gkSp: [2.3, 4.7], pinRe: [0.35, 0.25], gkRe: [0.4, 0.25],
+  aimYaw: [0.002, 0.03], aimPow: [0.004, 0.03],
+};
+const pinSpeed = lv => TUNE.pinSp[0] + TUNE.pinSp[1] * lv / 100;
+const gkSpeed = lv => TUNE.gkSp[0] + TUNE.gkSp[1] * lv / 100;
+const pinReact = lv => TUNE.pinRe[0] - TUNE.pinRe[1] * lv / 100;
+const gkReact = lv => TUNE.gkRe[0] - TUNE.gkRe[1] * lv / 100;
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const ease = t => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
@@ -301,7 +306,7 @@ function restartFor(w, ev) {
 
 // ---------------- IA ----------------
 // Erro de execução (mira/força) em função do nível do time.
-export const aimError = lv => { const e = 1 - lv / 100; return { yaw: 0.006 + e * 0.08, power: 0.008 + e * 0.07 }; };
+export const aimError = lv => { const e = 1 - lv / 100; return { yaw: TUNE.aimYaw[0] + e * TUNE.aimYaw[1], power: TUNE.aimPow[0] + e * TUNE.aimPow[1] }; };
 
 function cloneWorld(src) {
   return {
@@ -369,11 +374,12 @@ function lerpTable(tab, u) {
 }
 
 // Valor do resultado de um chute para o time.
-function evalOutcome(res, team, lastTouch) {
+// gv = [valor do gol a favor, valor do gol contra] (muda com o placar e o tempo, ver mood()).
+function evalOutcome(res, team, lastTouch, gv = GV_NORMAL) {
   const { ev, w } = res;
   const d = team === 0 ? 1 : -1;
   const prog = x => clamp((d * x + HALF_L) / L, 0, 1);  // 0 = próprio gol, 1 = gol adversário
-  if (ev.type === 'goal') return (ev.side > 0 ? 0 : 1) === team ? 100 : -100;
+  if (ev.type === 'goal') return (ev.side > 0 ? 0 : 1) === team ? gv[0] : -gv[1];
   if (ev.type === 'side' || ev.type === 'end') {
     // bola parada: vale o que o time que vai cobrar costuma conseguir com um toque só
     const r = restartFor(w, ev), mine = r.team === team, u = prog(r.spot.x);
@@ -391,17 +397,30 @@ function evalOutcome(res, team, lastTouch) {
   return s.q * q + s.base * (1 - q) + s.u * u;
 }
 
+// Audácia: perdendo no fim do jogo, a CPU aceita arriscar (um gol sofrido pesa menos que um gol feito);
+// ganhando no fim, ela joga mais segura. Empatado ou com tempo de sobra, joga normal.
+const GV_NORMAL = [100, 100];
+function mood(src, team) {
+  if (!src.score || src.golden) return GV_NORMAL;
+  const diff = src.score[team] - src.score[1 - team];
+  const late = src.timeLeft !== undefined && src.timeLeft < 30;
+  if (!late || diff === 0) return GV_NORMAL;
+  if (diff < 0) return diff === -1 ? [100, 55] : [100, 75];
+  return diff === 1 ? [65, 100] : [85, 100];
+}
+
 // Planejador: testa centenas de chutes, depois confere os melhores com o erro de execução do time.
 // É um gerador para poder ser processado em pedaços, sem travar a animação.
-function* planner(src, team, lastTouch) {
+function* planner(src, team, lastTouch, errOverride) {
   const base = cloneWorld(src);
   const bp = base.ball.p;
   const d = team === 0 ? 1 : -1, gx = d * HALF_L;
-  const err = aimError(src.levels[team].team);
+  const err = errOverride || aimError(src.levels[team].team);
+  const gv = mood(src, team);
   const cands = [];
   const test = (yaw, power) => {
     const r = simulateKick(base, team, yaw, power);
-    cands.push({ yaw, power, val: evalOutcome(r, team, lastTouch), kind: r.ev.type });
+    cands.push({ yaw, power, val: evalOutcome(r, team, lastTouch, gv), kind: r.ev.type });
   };
   // 1) chutes ao gol: varre a boca do gol (cantos incluídos) com várias forças
   const depth = d * (gx - bp.x);
@@ -451,7 +470,7 @@ function* planner(src, team, lastTouch) {
     const K = 6;
     for (let k = 0; k < K; k++) {
       const r = simulateKick(base, team, c.yaw + gauss() * ys, clamp(c.power + gauss() * ps, 0.02, 1));
-      sum += evalOutcome(r, team, lastTouch);
+      sum += evalOutcome(r, team, lastTouch, gv);
       yield;
     }
     const score = 0.25 * c.val + 0.75 * (sum / K);
@@ -461,7 +480,7 @@ function* planner(src, team, lastTouch) {
 }
 
 // Acesso ao motor sem gráficos, usado pelo simulador de partidas em tools/sim.mjs.
-export const engine = { L, W, HALF_L, HALF_W, GW, BALL_R, ZSCALE, PHYS_DT, worldStep, restartFor, planner, cloneWorld, simulateKick, evalOutcome, shotQuality, VALUES, aimError, kickVelocity, gauss, clamp };
+export const engine = { TUNE, L, W, HALF_L, HALF_W, GW, BALL_R, ZSCALE, PHYS_DT, worldStep, restartFor, planner, cloneWorld, simulateKick, evalOutcome, shotQuality, VALUES, aimError, kickVelocity, gauss, clamp };
 
 let sharedRenderer = null;
 function getRenderer(canvas) {

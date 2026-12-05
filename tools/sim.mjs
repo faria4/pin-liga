@@ -43,14 +43,16 @@ function resolveOverlaps(m) {
   b.x = clamp(b.x, -HALF_L + BALL_R, HALF_L - BALL_R); b.z = clamp(b.z, -HALF_W + BALL_R, HALF_W - BALL_R); b.y = BALL_R;
 }
 
-function plan(m) {
-  const g = planners[m.possession](m, m.possession, m.touches + 1 >= m.maxTouches);
+function plan(m, errOverride) {
+  const g = planners[m.possession](m, m.possession, m.touches + 1 >= m.maxTouches, errOverride);
   let r; do { r = g.next(); } while (!r.done);
   return r.value;
 }
 
 // Uma partida completa. Devolve placar e a lista de lances.
-export function playMatch(levels, formations, duration = 90) {
+// opts.err[t]: erro de execução {yaw, power} do time t (null = o do nível). Serve para imitar um jogador humano.
+export function playMatch(levels, formations, duration = 90, opts = {}) {
+  const errs = opts.err || [null, null];
   const m = {
     ball: { p: { x: 0, y: BALL_R, z: 0 }, v: { x: 0, y: 0, z: 0 } }, pins: makePins(formations),
     mouth: 0, lastTouch: 0, kicker: 0, t: 0, levels, onHit: null,
@@ -58,14 +60,16 @@ export function playMatch(levels, formations, duration = 90) {
   };
   const score = [0, 0], log = [];
   let timeLeft = duration;
+  m.score = score; m.timeLeft = timeLeft;
   const reset = (spot) => { for (const p of m.pins) { p.x = p.hx; p.z = p.hz; p.vx = p.vz = 0; } if (spot) { m.ball.p.x = spot.x; m.ball.p.z = spot.z; } m.ball.p.y = BALL_R; m.ball.v.x = m.ball.v.y = m.ball.v.z = 0; resolveOverlaps(m); };
   reset({ x: 0, z: 0 });
   for (let guard = 0; guard < 400; guard++) {
     if (timeLeft <= 0) break;
     const team = m.possession, from = { x: m.ball.p.x, z: m.ball.p.z };
     const q = shotQuality(m, team);
-    const pl = plan(m);
-    const err = aimError(levels[team].team);
+    m.timeLeft = timeLeft;
+    const pl = plan(m, errs[team] || undefined);
+    const err = errs[team] || aimError(levels[team].team);
     const power = clamp(pl.power + gauss() * err.power, 0.02, 1), yaw = pl.yaw + gauss() * err.yaw;
     const v = kickVelocity(power, yaw);
     Object.assign(m.ball.v, v); m.ball.p.y = BALL_R + 0.001;
@@ -97,7 +101,8 @@ export function playMatch(levels, formations, duration = 90) {
 }
 
 // ---------------- execução direta ----------------
-if (import.meta.url === `file://${process.argv[1]}`) {
+import { pathToFileURL } from 'node:url';
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const t0 = Date.now();
   const res = [];
   for (let i = 0; i < N; i++) {

@@ -1,5 +1,5 @@
 import { TEAMS, DIV_A, DIV_B } from './data.js';
-import { newLeague, leagueTable, simulateWholeLeague, formationsFor } from './league.js';
+import { newLeague, leagueTable, simulateWholeLeague, formationsFor, playLeagueRound } from './league.js';
 import { cupField, createCup, simulateRest, userResult, CUPS } from './cups.js';
 
 // Modo carreira: Brasileirão (Série A ou B, 38 rodadas) -> copas -> acesso/rebaixamento -> próxima temporada.
@@ -37,11 +37,39 @@ export function newCareer(name, team, formation) {
   };
 }
 
+// Transferência: o treinador assume outro clube no meio do Brasileirão (não durante as copas).
+// Títulos e histórico continuam. Se o novo clube está na outra divisão, a carreira passa a seguir
+// aquela liga, que é simulada até a mesma rodada; a liga antiga continua sendo simulada em paralelo.
+export function canTransfer(c) { return c.phase === 'league'; }
+export function transferCareer(c, team, levels) {
+  if (!canTransfer(c) || team === c.team) return false;
+  const div = c.divs.A.includes(team) ? 'A' : c.divs.B.includes(team) ? 'B' : null;
+  if (!div) return false;
+  (c.transfers ||= []).push({ year: c.year, round: c.league.round + 1, from: c.team, to: team });
+  if (div !== c.div) {
+    let lg = c.otherLeague;
+    if (!lg) lg = newLeague(c.divs[div]);
+    while (lg.round < c.league.round) playLeagueRound(lg, levels, null, 0, 0);
+    c.otherLeague = c.league;
+    c.league = lg;
+    c.div = div;
+  }
+  c.team = team;
+  return true;
+}
+// Mantém a outra liga (se existir) na mesma rodada da liga do usuário.
+export function syncOtherLeague(c, levels) {
+  const o = c.otherLeague;
+  if (!o) return;
+  while (o.round < c.league.round && o.round < o.schedule.length) playLeagueRound(o, levels, null, 0, 0);
+}
+
 // Brasileirão terminou: monta as tabelas finais, a classificação para as copas e cria as copas do usuário.
 export function endLeagueSeason(c, levels) {
   const other = c.div === 'A' ? 'B' : 'A';
-  const otherLeague = newLeague(c.divs[other]);
+  const otherLeague = c.otherLeague || newLeague(c.divs[other]);
   simulateWholeLeague(otherLeague, levels);
+  c.otherLeague = null;
   const tables = { [c.div]: leagueTable(c.league).map(r => r.code), [other]: leagueTable(otherLeague).map(r => r.code) };
   const A = tables.A, B = tables.B;
   const libBR = A.slice(0, 4), sulBR = A.slice(4, 10);
@@ -67,15 +95,15 @@ export function endLeagueSeason(c, levels) {
   c.phase = 'cups';
   c.cups = cups;
   c.cupIdx = 0;
-  if (c.div === 'A' && pos === 1) c.trophies.push({ year: c.year, title: 'Brasileirão Série A' });
-  if (c.div === 'B' && pos === 1) c.trophies.push({ year: c.year, title: 'Brasileirão Série B' });
+  if (c.div === 'A' && pos === 1) c.trophies.push({ year: c.year, title: 'Brasileirão Série A', team: c.team });
+  if (c.div === 'B' && pos === 1) c.trophies.push({ year: c.year, title: 'Brasileirão Série B', team: c.team });
   return c.seasonEnd;
 }
 
 // Avança para a próxima copa ou para o resumo da temporada.
 export function nextCup(c) {
   const cur = c.cups[c.cupIdx];
-  if (cur && cur.cup.champion === c.team) c.trophies.push({ year: c.year, title: CUPS[cur.type].name });
+  if (cur && cur.cup.champion === c.team) c.trophies.push({ year: c.year, title: CUPS[cur.type].name, team: c.team });
   c.cupIdx++;
   if (c.cupIdx >= c.cups.length) finishSeason(c);
 }
@@ -89,7 +117,7 @@ function finishSeason(c) {
   const champs = { CDB: null, LIB: se.otherCupChamps.LIB || null, SUL: se.otherCupChamps.SUL || null };
   for (const x of c.cups) champs[x.type] = x.cup.champion;
   c.history.push({
-    year: c.year, div: se.div, pos: se.pos, move,
+    year: c.year, team: c.team, div: se.div, pos: se.pos, move,
     cups: c.cups.map(x => ({ type: x.type, result: userResult(x.cup, c.team) })),
     champs: { A: se.champA, B: se.champB, ...champs },
   });
@@ -106,5 +134,5 @@ export function startNextSeason(c) {
   c.league = newLeague(c.divs[c.div]);
   c.cpuForm = formationsFor(TEAMS.map(t => t.code));
   c.phase = 'league';
-  c.cups = []; c.cupIdx = 0; c.seasonEnd = null;
+  c.cups = []; c.cupIdx = 0; c.seasonEnd = null; c.otherLeague = null;
 }

@@ -88,7 +88,16 @@ export function simulateWholeLeague(lg, levels) {
   while (lg.round < lg.schedule.length) playLeagueRound(lg, levels, null, 0, 0);
 }
 
-// Classificação: pontos, saldo de gols, gols marcados, gols sofridos (menos é melhor).
+// Sorteio estável: o mesmo campeonato sempre dá o mesmo resultado (a tabela não "pula" ao ser redesenhada),
+// mas cada campeonato tem o seu sorteio, porque a semente vem dos confrontos sorteados no calendário.
+function lotKey(code, seed) {
+  let h = 2166136261;
+  const s = seed + '|' + code;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+// Classificação: pontos, saldo de gols, vitórias, gols marcados, gols sofridos (menos é melhor) e sorteio.
 export function standings(codes, matches) {
   const t = Object.fromEntries(codes.map(c => [c, { code: c, P: 0, J: 0, V: 0, E: 0, D: 0, GP: 0, GC: 0, SG: 0 }]));
   for (const m of matches) {
@@ -102,7 +111,9 @@ export function standings(codes, matches) {
   }
   const list = Object.values(t);
   for (const x of list) x.SG = x.GP - x.GC;
-  list.sort((a, b) => b.P - a.P || b.SG - a.SG || b.GP - a.GP || a.GC - b.GC || a.code.localeCompare(b.code));
+  const seed = matches.slice(0, 4).map(m => m.h + m.a).join('');
+  for (const x of list) x.lot = lotKey(x.code, seed);
+  list.sort((a, b) => b.P - a.P || b.SG - a.SG || b.V - a.V || b.GP - a.GP || a.GC - b.GC || a.lot - b.lot);
   return list;
 }
 export const leagueTable = lg => standings(lg.codes, lg.schedule.flat());

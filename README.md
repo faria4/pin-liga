@@ -22,6 +22,8 @@ Jogo de futebol de pinos em 3D para celular (na horizontal), feito com HTML + Ja
   - Série B: 1º–4º sobem.
   - Depois do campeonato vem a Copa do Brasil, e a Libertadores ou a Sul-Americana se você se classificou. Depois disso começa a próxima temporada.
   - Dá para ter várias carreiras e apagar as que não quiser.
+  - **Transferência:** durante o Brasileirão (Série A ou B), você pode assumir qualquer outro clube das duas séries e continuar a carreira com ele. Títulos e histórico continuam. Durante as copas não dá para trocar.
+  - Desempate na tabela: pontos, saldo de gols, vitórias, gols marcados, gols sofridos (menos é melhor) e, se ainda empatar, sorteio.
 - **Torneios**: Copa do Brasil, Libertadores e Sul-Americana avulsas.
   - Cada uma tem 32 times. Na fase de grupos são 8 grupos de 4, em turno único.
   - Oitavas, quartas e semifinal são em ida e volta, sem gol qualificado. A final é em jogo único.

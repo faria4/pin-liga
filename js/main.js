@@ -2,7 +2,7 @@ import { TEAMS, TEAM, FORMATIONS, FORMATION_NAMES, COUNTRY_NAME, FINAL_STADIUM, 
 import { Match, unlockAudio } from './game.js';
 import { loadLevels, saveLevels, defaultLevels, simulateMatch, userMatchIn, playLeagueRound, leagueTable } from './league.js';
 import { CUPS, STAGES, STAGE_NAME, GROUP_LETTERS, cupField, createCup, groupTable, currentDay, userMatchOf, playDay, needsWinner, priorAggregate, simulateRest, userAlive, userResult } from './cups.js';
-import { loadCareers, saveCareer, deleteCareer, getCareer, newCareer, endLeagueSeason, nextCup, startNextSeason } from './career.js';
+import { loadCareers, saveCareer, deleteCareer, getCareer, newCareer, endLeagueSeason, nextCup, startNextSeason, canTransfer, transferCareer, syncOtherLeague } from './career.js';
 
 const $ = id => document.getElementById(id);
 const MATCH_SECONDS = 90;
@@ -101,7 +101,7 @@ $('careerNew').onclick = () => openPick({ mode: 'career' });
 let pick = { mode: 'career', team: null, opp: null, formation: '4-3-3', tab: 'A' };
 
 function pickTabs() {
-  if (pick.mode === 'career' || (pick.mode === 'cup' && pick.cupType === 'CDB')) return ['A', 'B'];
+  if (pick.mode === 'career' || pick.mode === 'transfer' || (pick.mode === 'cup' && pick.cupType === 'CDB')) return ['A', 'B'];
   return ['A', 'B', 'X'];
 }
 
@@ -109,7 +109,7 @@ function openPick(opts) {
   const keepForm = pick.formation || '4-3-3';
   if (opts.mode !== 'friendly2') pick = { ...opts, team: null, opp: null, formation: keepForm, tab: 'A' };
   else { pick.mode = 'friendly2'; pick.tab = TEAM[pick.team].div; }
-  const titles = { career: 'Nova carreira • escolha seu time', friendly1: 'Amistoso • seu time', friendly2: 'Amistoso • adversário' };
+  const titles = { career: 'Nova carreira • escolha seu time', transfer: 'Transferência • escolha o novo clube', friendly1: 'Amistoso • seu time', friendly2: 'Amistoso • adversário' };
   $('pickTitle').textContent = pick.mode === 'cup' ? `${CUPS[pick.cupType].name} • seu time` : titles[pick.mode];
   const opp = pick.mode === 'friendly2';
   $('formTitle').style.display = $('formGrid').style.display = $('formPreview').style.display = opp ? 'none' : '';
@@ -126,12 +126,15 @@ function renderPick() {
   $('pickTabs').querySelectorAll('button').forEach(b => b.onclick = () => { pick.tab = b.dataset.t; renderPick(); });
   const g = $('teamGrid'); g.innerHTML = '';
   const sel = pick.mode === 'friendly2' ? pick.opp : pick.team;
-  for (const t of TEAMS.filter(x => x.div === pick.tab)) {
+  // na transferência as abas seguem as divisões atuais da carreira (com acessos e rebaixamentos)
+  const inTab = pick.mode === 'transfer' ? TEAMS.filter(x => pick.divs[pick.tab].includes(x.code)) : TEAMS.filter(x => x.div === pick.tab);
+  for (const t of inTab) {
     const b = document.createElement('button');
-    b.className = 'team-btn' + (sel === t.code ? ' sel' : '') + (pick.mode === 'friendly2' && t.code === pick.team ? ' disabled' : '');
+    const blocked = (pick.mode === 'friendly2' && t.code === pick.team) || (pick.mode === 'transfer' && t.code === pick.current);
+    b.className = 'team-btn' + (sel === t.code ? ' sel' : '') + (blocked ? ' disabled' : '');
     const sub = t.div === 'X' ? `${esc(t.name)} • ${COUNTRY_NAME[t.country]}` : esc(t.name);
     b.innerHTML = `${swatch(t.code)}<b>${t.code}</b><small>${sub}</small>`;
-    b.onclick = () => { if (pick.mode === 'friendly2') pick.opp = t.code; else pick.team = t.code; renderPick(); };
+    b.onclick = () => { if (blocked) return; if (pick.mode === 'friendly2') pick.opp = t.code; else pick.team = t.code; renderPick(); };
     g.appendChild(b);
   }
   const fg = $('formGrid'); fg.innerHTML = '';
@@ -164,6 +167,7 @@ function drawFormation(cv, form, code) {
 $('pickBack').onclick = () => {
   if (pick.mode === 'friendly2') openPick({ mode: 'friendly1' });
   else if (pick.mode === 'career') openCareers();
+  else if (pick.mode === 'transfer') openHub();
   else show('scr-menu');
 };
 $('pickNext').onclick = () => {
@@ -191,6 +195,18 @@ $('pickNext').onclick = () => {
         ctx = { kind: 'cup', cup }; hubTab = null; openHub();
       },
     });
+  } else if (pick.mode === 'transfer') {
+    const c = ctx.c, to = pick.team, form = pick.formation;
+    const div = c.divs.A.includes(to) ? 'A' : 'B';
+    const note = div !== c.div ? `<br>A carreira passa para a <b>Série ${div}</b>, na rodada ${c.league.round + 1}.` : `<br>Você continua na Série ${div}, na rodada ${c.league.round + 1}.`;
+    modal(`<h2>Assumir o ${tname(to)}?</h2><p>Você deixa o ${tname(c.team)}. Títulos e histórico da carreira continuam com você.${note}</p>`, [
+      { label: 'Assinar', cls: 'primary', fn: () => {
+        transferCareer(c, to, levels); c.formation = form;
+        if (!saveCareer(c)) modal('<h2>Sem espaço</h2><p>Não foi possível salvar. Apague uma carreira antiga.</p>', [{ label: 'OK' }]);
+        hubTab = null; openHub();
+      } },
+      { label: 'Cancelar' },
+    ]);
   } else if (pick.mode === 'friendly1') {
     openPick({ mode: 'friendly2' });
   } else {
@@ -319,6 +335,7 @@ function renderHub() {
     setButtons([
       { label: 'Jogar', cls: 'primary', fn: () => playUserMatch() },
       { label: 'Simular', fn: () => simulateUserMatch() },
+      ...(canTransfer(c) ? [{ label: 'Trocar de time', cls: 'ghost', fn: () => openTransfer() }] : []),
     ]);
     if (lg.round > 0) { last = lg.schedule[lg.round - 1]; lastTitle = `Rodada ${lg.round}`; }
     tabs = ['Tabela'];
@@ -411,16 +428,24 @@ function koHtml(cup, me) {
   }).join('') + (cup.champion ? `<div class="champion">🏆 Campeão: ${swatch(cup.champion)} ${tname(cup.champion)}</div>` : '');
 }
 
+function openTransfer() {
+  const c = ctx.c;
+  openPick({ mode: 'transfer', current: c.team, divs: c.divs });
+  pick.tab = c.div; pick.formation = c.formation;
+  renderPick();
+}
+
 function historyHtml(c) {
   const trophies = c.trophies.length
-    ? c.trophies.map(t => `<div class="trophy">🏆 ${t.title} <span class="muted">${t.year}</span></div>`).join('')
+    ? c.trophies.map(t => `<div class="trophy">🏆 ${t.title} <span class="muted">${t.year}${t.team ? ' • ' + t.team : ''}</span></div>`).join('')
     : '<span class="muted">Nenhum título ainda.</span>';
   const seasons = c.history.length
-    ? `<table class="table"><thead><tr><th>Ano</th><th>Série</th><th>Pos.</th><th style="text-align:left">Copas</th></tr></thead><tbody>` +
-      c.history.slice().reverse().map(h => `<tr><td>${h.year}</td><td>${h.div}</td><td>${h.pos}º${h.move ? `<br><small class="${h.move.startsWith('Acesso') ? 'good' : 'bad'}">${h.move.startsWith('Acesso') ? 'subiu' : 'caiu'}</small>` : ''}</td>
+    ? `<table class="table"><thead><tr><th>Ano</th><th>Time</th><th>Série</th><th>Pos.</th><th style="text-align:left">Copas</th></tr></thead><tbody>` +
+      c.history.slice().reverse().map(h => `<tr><td>${h.year}</td><td>${h.team ? swatch(h.team) + h.team : '-'}</td><td>${h.div}</td><td>${h.pos}º${h.move ? `<br><small class="${h.move.startsWith('Acesso') ? 'good' : 'bad'}">${h.move.startsWith('Acesso') ? 'subiu' : 'caiu'}</small>` : ''}</td>
         <td style="text-align:left">${h.cups.map(x => `${x.type}: ${x.result}`).join('<br>')}</td></tr>`).join('') + '</tbody></table>'
     : '<span class="muted">A primeira temporada ainda está em andamento.</span>';
-  return `<div class="history"><h4>Títulos</h4>${trophies}<h4>Temporadas</h4>${seasons}</div>`;
+  const tr = (c.transfers || []).slice().reverse().map(t => `<div class="trophy">${t.year} • rodada ${t.round}: ${swatch(t.from)}${t.from} → ${swatch(t.to)}${t.to}</div>`).join('');
+  return `<div class="history"><h4>Títulos</h4>${trophies}<h4>Temporadas</h4>${seasons}${tr ? `<h4>Transferências</h4>${tr}` : ''}</div>`;
 }
 
 $('hubBack').onclick = () => { if (ctx.kind === 'career') openCareers(); else show('scr-menu'); };
@@ -476,6 +501,7 @@ function applyResult(ug, og, golden, simulated) {
     const c = ctx.c;
     const roundNo = k.lg.round + 1;
     const round = playLeagueRound(k.lg, levels, me, ug, og);
+    syncOtherLeague(c, levels);
     const m = round.find(x => x.h === me || x.a === me);
     let extra = '';
     if (k.lg.round >= k.lg.schedule.length) {
